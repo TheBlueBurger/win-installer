@@ -1,0 +1,167 @@
+# Custom web UI for SetupBuilder installers
+
+An installer can show your own HTML/CSS/JavaScript instead of the classic
+wizard. Setup hosts the page in **Microsoft Edge WebView2** and exposes a
+`window.setup` object with the same information and actions the classic
+wizard uses. All install logic is unchanged: extraction, shortcuts, the
+Settings > Apps entry, rollback and the uninstaller.
+
+## Enabling it
+
+In the project file (or the **Web UI** tab in SetupBuilder):
+
+```ini
+[Setup]
+CustomUI=webui                  ; installer page: folder containing index.html (+ css/js/images/fonts)
+CustomUISize=760x500            ; window client size at 100% scaling (default 640x460)
+UninstallCustomUI=uninstallui   ; uninstaller page (packed into uninstall.exe)
+UninstallCustomUISize=640x440   ; default: same as CustomUISize
+CustomUIFallback=yes            ; yes: use the classic UI if WebView2 is unavailable
+                                ; no:  require WebView2 (setup offers to download it)
+```
+
+* With no `CustomUI`, setup always uses the classic wizard. With no
+  `UninstallCustomUI`, the uninstaller uses the classic message boxes.
+  The two are independent: either, both or neither can be set.
+* Every file in the folder is compressed into the installer and served from
+  memory at `https://setup.local/`. Use relative URLs (`style.css`,
+  `img/logo.png`). External links open in the user's browser.
+* Silent installs (`/S`) never show any UI.
+* Command-line switches for testing: `/WEBDEVTOOLS` enables F12 developer
+  tools and the right-click menu; `/NATIVEUI` forces the classic wizard
+  (only when the fallback is allowed); `/LOG="file"` also records page
+  errors, `setup.log()` lines and every file served.
+
+The window appears after `index.html` has loaded (so there is no white flash).
+If WebView2 is missing, or the page does not load within 20 seconds, setup
+falls back to the classic wizard, or shows an error if the fallback is disabled.
+
+## `setup.info` (available immediately)
+
+| Property | Description |
+|---|---|
+| `apiVersion` | `2` |
+| `mode` | `"install"` or `"uninstall"` |
+| `appName`, `appVersion`, `publisher`, `url` | From the project |
+| `installDir` | Suggested folder: `/DIR=`, else the previous installation's folder, else `defaultDir` |
+| `defaultDir` | `DefaultDirName` with constants expanded |
+| `allowChangeDir` | `false` if the user may not choose a folder |
+| `requiredBytes`, `requiredText` | Disk space needed, e.g. `"118 KB"` |
+| `license`, `info` | `null` or `{ format: "text" \| "rtf", text, rtf? }`. `text` is always plain text; `rtf` holds the original RTF |
+| `tasks` | Optional shortcuts: `[{ id, text, location, checked }]` |
+| `shortcuts` | All shortcuts: `[{ id, name, location, optional }]` |
+| `postInstall` | Finish-page programs: `[{ id, text, checked }]` (empty with `/NORUN`) |
+| `admin`, `elevated` | All-users install / running elevated |
+| `uninstaller`, `appsList` | Whether uninstall.exe and the Settings > Apps entry are created |
+| `wizardColor` | `"#RRGGBB"` from `WizardColor` |
+
+## Methods (all return Promises)
+
+| Call | Result |
+|---|---|
+| `setup.validateDir(path)` | `{ ok, dir, error, existsNonEmpty, freeBytes, freeText, requiredBytes }`. `dir` is the normalised path; `existsNonEmpty` means the folder already has files (ask before using it) |
+| `setup.browseForFolder(currentPath)` | Chosen folder (with the product folder name appended) or `null` |
+| `setup.install({ dir, tasks })` | Starts installing. `tasks` is an array of task ids to perform (omit for the defaults). Resolves `{ ok: true, dir }` or `{ ok: false, error }` |
+| `setup.cancel()` | During installation: requests cancellation and rollback. Resolves `{ cancelling }` (`false` once past the point of no return) |
+| `setup.finish({ run })` | After installation: runs the post-install programs whose ids are in `run` (omit for the defaults), then closes setup |
+| `setup.close()` | Closes setup (rejects while installing; call `cancel()` first) |
+| `setup.uninstall()` | Uninstaller only: runs `[UninstallRun]`, removes the installed files, shortcuts, folders and the Settings > Apps entry. Progress events follow; resolves `{ ok }` once started |
+| `setup.openUrl(url)` | Opens an `http(s):` or `mailto:` link in the default browser |
+| `setup.log(message)` | Writes a line to the `/LOG` file |
+| `setup.on(event, fn)` | Subscribes to an event; returns an unsubscribe function |
+
+### Running commands and handling files
+
+These work in both the installer and the uninstaller. Constants such as
+`{app}`, `{sys}`, `{appdata}` are expanded in every path and argument.
+
+| Call | Result |
+|---|---|
+| `setup.exec(options)` | Runs a program (see below). Resolves `{ ok, exitCode, output, timedOut }` or `{ ok: false, error }` |
+| `setup.expand(text)` | `text` with constants expanded, e.g. `await setup.expand('{appdata}\\MyApp')` |
+| `setup.pathExists(path)` | `{ exists, isDir, path }` |
+| `setup.deletePath(path, { recursive })` | Deletes a file, an empty folder, or a whole folder with `recursive: true`. Resolves `{ ok, existed, path, error? }`. Rejects relative paths, drive roots and well-known folders (Windows, Program Files, the user profile, AppData, Documents, Desktop, Start Menu, Temp, ...) |
+
+`setup.exec` options:
+
+| Option | Default | Meaning |
+|---|---|---|
+| `file` | (required) | Program, document or URL. `setup.exec('notepad.exe')` is shorthand for `{ file }` |
+| `args` | `""` | Command-line arguments |
+| `cwd` | program's folder | Working directory |
+| `wait` | `true` | Wait for the program to exit and report `exitCode` |
+| `hidden` | `true` | Hide the program's window (console tools run without a console) |
+| `capture` | `false` | Capture stdout + stderr into `output` (implies waiting; up to 4 MB) |
+| `timeout` | none | Milliseconds to wait; with `capture` the program is terminated when it expires (`timedOut: true`) |
+| `elevate` | `false` | Run as administrator (UAC prompt unless setup is already elevated); cannot be combined with `capture` |
+
+Commands run on a background thread, so the page stays responsive. For example:
+
+```js
+// Is the app running? Close it before uninstalling.
+const r = await setup.exec({ file: '{sys}\\tasklist.exe', args: '/fi "imagename eq MyApp.exe" /fo csv /nh', capture: true });
+if (r.output.includes('"MyApp.exe"')) await setup.exec({ file: '{sys}\\taskkill.exe', args: '/im MyApp.exe /f' });
+
+// Optionally remove user data that is not part of the installation.
+if (removeData) await setup.deletePath('{appdata}\\MyApp', { recursive: true });
+await setup.uninstall();
+```
+
+## The uninstaller page
+
+`uninstall.exe` (also started from Settings > Apps > Uninstall) shows the
+`UninstallCustomUI` page instead of the classic "Are you sure?" message box.
+The page confirms with the user, may run any preparation through `exec` /
+`deletePath`, then calls `setup.uninstall()` and shows the result:
+
+* `setup.info` has `mode: "uninstall"` and `installDir` (the folder being removed).
+* Events: `progress`, `status`, `file`, then `done` with
+  `{ success, error, failed: [paths that could not be deleted] }`.
+* Closing the window before `uninstall()` simply exits; while removal runs it
+  cannot be cancelled. `uninstall.exe /S` stays silent and never shows the page.
+* `{app}` refers to the installation being removed.
+
+## Events
+
+| Event | Data |
+|---|---|
+| `progress` | `{ indeterminate: true }` or `{ indeterminate: false, permille, percent }` |
+| `status` | `{ text }`: "Extracting files...", "Creating shortcuts...", ... |
+| `file` | `{ text }`: the file currently being written |
+| `noreturn` | Programs from `[Run]` are about to run; cancelling is no longer possible |
+| `done` | `{ success, cancelled, error, warnings: [], installDir }` |
+| `closerequest` | The user clicked the window's close button: `{ installing, done }` |
+
+Default behaviour when the page does **not** subscribe:
+
+* `closerequest`: setup shows the classic "Exit Setup?" confirmation.
+* `done` with `cancelled: true`: setup closes.
+
+If the page subscribes to `closerequest` but does nothing, a second click on
+the close button falls back to the built-in confirmation, so a broken page can
+always be closed.
+
+## Minimal page
+
+```html
+<!doctype html>
+<meta charset="utf-8">
+<h1 id="title"></h1>
+<p>Installing to <code id="dir"></code></p>
+<progress id="bar" max="100" value="0"></progress>
+<button id="go">Install</button>
+<script>
+  const S = window.setup;
+  document.getElementById('title').textContent = `Install ${S.info.appName}`;
+  document.getElementById('dir').textContent = S.info.installDir;
+  S.on('progress', (p) => { if (!p.indeterminate) bar.value = p.percent; });
+  S.on('done', (r) => r.success ? S.finish() : alert(r.error));
+  go.onclick = async () => {
+    const r = await S.install({ dir: S.info.installDir });
+    if (!r.ok) alert(r.error);
+  };
+</script>
+```
+
+`example\webui` is a complete wizard (license, folder choice, tasks, summary,
+progress, finish options, dark mode) to start from.

@@ -1,0 +1,205 @@
+# SetupBuilder
+
+SetupBuilder turns a folder of files into a single-file Windows installer
+(`setup.exe`), written in C++ against the raw Win32 API with no runtime
+dependencies.
+
+You can edit projects in a GUI or build them from scripts with a
+command-line compiler. The installers it produces have:
+
+- **A classic setup wizard** with welcome, license, information, install
+  location, additional tasks, ready, progress and finish pages. They are
+  DPI-aware and have keyboard support.
+- **An optional custom HTML/CSS/JavaScript UI**, for both the installer and
+  the uninstaller, hosted in Microsoft Edge WebView2. It falls back to the
+  classic UI if WebView2 is missing (see [WEBUI.md](WEBUI.md)).
+- **Strong compression** using the Windows Compression API (LZMS by default),
+  streamed in 64 MiB chunks with a CRC-32 check on each chunk.
+- **No practical size limit.** Payloads that would push the `.exe` past the
+  4 GiB limit Windows can run are split automatically into `setup-1.bin`,
+  `setup-2.bin`, and so on.
+- **Shortcuts** on the desktop, in the Start Menu or in the Startup folder.
+  Any of them can be optional, shown as checkboxes.
+- **Programs to run** during installation, as Finish-page checkboxes, or
+  before uninstalling.
+- **An uninstaller** (`uninstall.exe`) and an entry in **Settings > Apps**.
+  It reuses the previous install folder on upgrades.
+- **Silent installs** (`/S /DIR= /LOG= /NORUN`) with meaningful exit codes.
+- **Rollback** if installation fails or is cancelled, and Retry/Cancel when a
+  file is in use.
+- **Per-user** (no UAC) or **all-users** (elevated) installs.
+
+> The release installer for SetupBuilder itself (`dist/`) is built with
+> SetupBuilder, using a custom web UI for both install and uninstall.
+
+## Contents
+
+- [Quick start](#quick-start)
+- [Building from source](#building-from-source)
+- [Using SetupBuilder](#using-setupbuilder)
+- [A minimal project](#a-minimal-project)
+- [Installer command line](#installer-command-line)
+- [Repository layout](#repository-layout)
+- [Documentation](#documentation)
+- [Limitations](#limitations)
+- [Third-party software](#third-party-software)
+
+## Quick start
+
+1. Build the tools: run `build.cmd` (see below), or install SetupBuilder with
+   `dist\Output\SetupBuilderSetup.exe`.
+2. Start `SetupBuilder.exe` and choose **File > Open**. Pick
+   `example\Counter.setup` (classic wizard) or `example\CounterWeb.setup`
+   (web UI installer and uninstaller).
+3. Press **F9** to build, then **F5** to run the installer you just built.
+
+## Building from source
+
+Requirements:
+
+- Windows 10 or 11, x64
+- Visual Studio 2022 or later with the **Desktop development with C++**
+  workload (MSVC and the Windows SDK). `build.cmd` finds it with `vswhere`.
+- `curl` and `tar`, which are built into Windows 10 and later. They are used
+  once to download the Microsoft Edge WebView2 SDK from NuGet into `deps\`.
+
+```bat
+build.cmd
+```
+
+The build runs these steps:
+
+| Step | Output |
+|---|---|
+| Installer runtime | `build\stub.exe` (embedded into both tools) |
+| Command-line compiler | `SetupBuilderCmd.exe` |
+| GUI | `SetupBuilder.exe` |
+| Example app and installers | `example\Output\CounterSetup.exe`, `example\Output\CounterWebSetup.exe` |
+| SetupBuilder's own installer | `dist\Output\SetupBuilderSetup.exe` |
+
+Both tools are self-contained, single `.exe` files: the installer runtime is
+embedded as a resource, so building installers needs no compiler.
+
+## Using SetupBuilder
+
+### GUI: `SetupBuilder.exe`
+
+| Tab | Contents |
+|---|---|
+| **Application** | Name, version, publisher, copyright, website, per-user or all-users install, default folder, output file |
+| **Files** | Files and folders to install (supports drag and drop from Explorer) |
+| **Shortcuts** | Start Menu, desktop and Startup shortcuts, optionally offered as checkboxes |
+| **Run Programs** | Programs to run during install, from the Finish page, or before uninstalling |
+| **Options** | License and information files, setup icon, wizard color, compression, data slicing, uninstaller and Settings > Apps entry |
+| **Web UI** | Folders with custom HTML installer and uninstaller pages, window sizes, fallback |
+
+Keyboard shortcuts: **Ctrl+N/O/S** (new, open, save), **F9** (build),
+**F5** (test the built installer). Projects are plain-text `.setup` files,
+the same format the command-line compiler reads. Saving from the GUI rewrites
+the file without comments.
+
+### Command line: `SetupBuilderCmd.exe`
+
+```
+SetupBuilderCmd.exe <project.setup> [/O<output.exe>] [/Q]
+```
+
+| Option | Meaning |
+|---|---|
+| `/O<file>` | Override `OutputFile` |
+| `/Q` | Quiet: only print warnings and errors |
+
+Exit codes: `0` success, `1` build error (with the project line number),
+`2` usage error.
+
+## A minimal project
+
+```ini
+[Setup]
+AppName=My App
+AppVersion=1.2.0
+AppPublisher=Example Corp
+
+[Files]
+Source: "bin\*"; DestDir: "{app}"; Flags: recursesubdirs
+
+[Shortcuts]
+Name: "My App"; Location: startmenu; Target: "{app}\MyApp.exe"
+
+[Run]
+Filename: "{app}\MyApp.exe"; Description: "&Launch My App"; Flags: postinstall nowait
+```
+
+This builds `Output\My AppSetup.exe`. By default it is a per-user install into
+`%LOCALAPPDATA%\Programs\My App`, with an uninstaller and an entry in
+Settings > Apps. Every directive, section, flag and constant is documented in
+[docs/project-file.md](docs/project-file.md).
+
+## Installer command line
+
+Installers built with SetupBuilder accept:
+
+| Switch | Meaning |
+|---|---|
+| `/S`, `/SILENT`, `/VERYSILENT`, `/QUIET` | Install without any UI |
+| `/DIR="path"` | Install folder (default: the previous installation's folder, else `DefaultDirName`) |
+| `/NORUN` | Skip post-install programs |
+| `/LOG="file"` | Write a detailed log (also records web UI script errors) |
+| `/NATIVEUI` | Use the classic wizard even if a web UI is included (when fallback is allowed) |
+| `/WEBDEVTOOLS` | Enable developer tools (F12) in the web UI |
+| `/?` | Show this help |
+
+Exit codes: `0` success, `1` failed (changes rolled back), `2` cancelled.
+
+`uninstall.exe` (in the install folder, also started from Settings > Apps)
+accepts `/S`, `/LOG=`, `/NATIVEUI` and `/WEBDEVTOOLS`.
+
+## Repository layout
+
+```
+build.cmd              Builds everything (see above)
+common.h               Payload format and config shared by the tools and the runtime
+stub.cpp               Installer/uninstaller runtime: wizard, extraction, shortcuts,
+                       registry, uninstall, silent mode
+stub_webui.inl         WebView2 host and the window.setup API for custom UIs
+buildcore.h/.cpp       Project model, .setup parser/writer, the build itself
+builder_cli.cpp        SetupBuilderCmd.exe
+builder_gui.cpp/.rc    SetupBuilder.exe (dialog-based GUI)
+resource.h             GUI resource IDs
+builder.ico            Application icon (generated by tools\make-icon.ps1)
+WEBUI.md               window.setup API reference for custom installer/uninstaller pages
+docs/                  Project file reference and architecture notes
+example/               Example app (src/), classic and web UI projects, web UI pages
+dist/                  Installer project for SetupBuilder itself
+tools/                 Helper scripts
+```
+
+## Documentation
+
+- [docs/project-file.md](docs/project-file.md): complete `.setup` reference
+- [WEBUI.md](WEBUI.md): building custom HTML installer and uninstaller pages
+- [docs/architecture.md](docs/architecture.md): how installers are put
+  together (payload format, slicing, uninstall flow, registry use, WebView2
+  hosting)
+
+## Limitations
+
+- x64 only. The installers run on Windows 10 and 11.
+- The UI text is English only.
+- No built-in code signing. You can sign the output with `signtool`: the
+  payload layout leaves room for an Authenticode signature, but this has not
+  been tested yet.
+- The Settings > Apps entry supports uninstall only (no Modify/Repair).
+- Custom web UIs need the Microsoft Edge WebView2 Runtime. It ships with
+  Windows 11 and is present on nearly all Windows 10 PCs. Without it, setup
+  falls back to the classic UI unless `CustomUIFallback=no`.
+
+## Third-party software
+
+SetupBuilder, and every installer it produces, statically links the
+**Microsoft Edge WebView2 loader** from the
+[Microsoft.Web.WebView2](https://www.nuget.org/packages/Microsoft.Web.WebView2)
+SDK. The SDK's BSD-style license requires its copyright notice to accompany
+binary redistributions. See
+[dist/THIRD-PARTY-NOTICES.txt](dist/THIRD-PARTY-NOTICES.txt), and include that
+notice with installers you distribute.

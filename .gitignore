@@ -1,0 +1,18 @@
+# Build output
+build/
+*.obj
+*.res
+*.pdb
+*.ilk
+*.exp
+*.lib
+*.tmp
+
+# Built programs and installers (produced by build.cmd)
+/SetupBuilder.exe
+/SetupBuilderCmd.exe
+example/app/Counter.exe
+Output/
+
+# Downloaded WebView2 SDK (build.cmd fetches it)
+deps/

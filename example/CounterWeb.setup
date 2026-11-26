@@ -1,0 +1,40 @@
+; Counter, packaged with a custom HTML user interface (see webui\ and WEBUI.md).
+; Everything else is identical to Counter.setup.
+
+[Setup]
+AppId=ExampleSoftware.Counter
+AppName=Counter
+AppVersion=1.0.0
+AppPublisher=Example Software
+AppCopyright=Copyright (c) 2026 Example Software
+DefaultDirName={userpf}\Counter
+PrivilegesRequired=lowest
+OutputFile=Output\CounterWebSetup.exe
+LicenseFile=LICENSE.txt
+WizardColor=#0058B0
+Compression=lzms
+Uninstaller=yes
+CreateUninstallRegKey=yes
+AllowChangeDir=yes
+; Folder with index.html (+ css/js/images), shown with Microsoft Edge WebView2.
+CustomUI=webui
+; Window client size in pixels at 100% scaling.
+CustomUISize=760x500
+; yes = use the classic wizard if WebView2 is unavailable;
+; no  = require WebView2 (setup offers to download it).
+CustomUIFallback=yes
+; Separate web UI for uninstall.exe (Settings > Apps > Uninstall). It can run
+; commands, check and delete paths before calling setup.uninstall().
+UninstallCustomUI=uninstallui
+UninstallCustomUISize=640x440
+
+[Files]
+Source: "app\*"; DestDir: "{app}"; Flags: recursesubdirs
+
+[Shortcuts]
+Name: "Counter"; Location: startmenu; Target: "{app}\Counter.exe"
+Name: "Counter"; Location: desktop; Target: "{app}\Counter.exe"; Flags: optional unchecked
+
+[Run]
+Filename: "{app}\Counter.exe"; Description: "&Launch Counter"; Flags: postinstall nowait
+Filename: "{app}\README.txt"; Description: "View the &README file"; Flags: postinstall unchecked

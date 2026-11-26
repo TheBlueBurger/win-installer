@@ -1,0 +1,271 @@
+#include <windows.h>
+#include <commctrl.h>
+#include "resource.h"
+
+1 RT_MANIFEST "builder_gui.manifest"
+1 ICON "builder.ico"
+
+// The installer runtime that SetupBuilder copies and customises.
+STUB RCDATA "build\\stub.exe"
+
+// ---------------------------------------------------------------------------
+IDR_MENU MENU
+BEGIN
+    POPUP "&File"
+    BEGIN
+        MENUITEM "&New\tCtrl+N",            ID_FILE_NEW
+        MENUITEM "&Open...\tCtrl+O",        ID_FILE_OPEN
+        MENUITEM "&Save\tCtrl+S",           ID_FILE_SAVE
+        MENUITEM "Save &As...",             ID_FILE_SAVEAS
+        MENUITEM SEPARATOR
+        MENUITEM "E&xit",                   ID_FILE_EXIT
+    END
+    POPUP "&Build"
+    BEGIN
+        MENUITEM "&Build Installer\tF9",    ID_BUILD_BUILD
+        MENUITEM "&Test Installer\tF5",     ID_BUILD_TEST
+        MENUITEM "Open &Output Folder",     ID_BUILD_FOLDER
+    END
+    POPUP "&Help"
+    BEGIN
+        MENUITEM "&About SetupBuilder",     ID_HELP_ABOUT
+    END
+END
+
+IDR_ACCEL ACCELERATORS
+BEGIN
+    "N",    ID_FILE_NEW,    VIRTKEY, CONTROL
+    "O",    ID_FILE_OPEN,   VIRTKEY, CONTROL
+    "S",    ID_FILE_SAVE,   VIRTKEY, CONTROL
+    VK_F9,  ID_BUILD_BUILD, VIRTKEY
+    VK_F5,  ID_BUILD_TEST,  VIRTKEY
+END
+
+// ---------------------------------------------------------------------------
+IDD_MAIN DIALOGEX 0, 0, 470, 342
+STYLE DS_SETFONT | DS_CENTER | WS_POPUP | WS_CAPTION | WS_SYSMENU | WS_MINIMIZEBOX
+EXSTYLE WS_EX_APPWINDOW
+CAPTION "SetupBuilder"
+MENU IDR_MENU
+FONT 9, "Segoe UI", 400, 0, 0x1
+BEGIN
+    CONTROL         "", IDC_TAB, "SysTabControl32", WS_TABSTOP, 7, 7, 456, 222
+    LTEXT           "Build output:", -1, 7, 235, 100, 9
+    EDITTEXT        IDC_LOG, 7, 246, 456, 68, ES_MULTILINE | ES_READONLY | ES_AUTOVSCROLL | WS_VSCROLL
+    CONTROL         "", IDC_PROGRESS, "msctls_progress32", PBS_SMOOTH, 7, 323, 285, 11
+    PUSHBUTTON      "&Test Installer", IDC_TEST, 299, 320, 80, 16, WS_DISABLED
+    PUSHBUTTON      "&Build", IDC_BUILD, 383, 320, 80, 16
+END
+
+IDD_PAGE_APP DIALOGEX 0, 0, 446, 200
+STYLE DS_SETFONT | DS_CONTROL | WS_CHILD
+FONT 9, "Segoe UI", 400, 0, 0x1
+BEGIN
+    LTEXT           "Application &name:", -1, 10, 12, 92, 9
+    EDITTEXT        IDC_APPNAME, 105, 10, 210, 13, ES_AUTOHSCROLL
+    LTEXT           "&Version:", -1, 10, 31, 92, 9
+    EDITTEXT        IDC_APPVERSION, 105, 29, 80, 13, ES_AUTOHSCROLL
+    LTEXT           "&Publisher:", -1, 10, 50, 92, 9
+    EDITTEXT        IDC_PUBLISHER, 105, 48, 210, 13, ES_AUTOHSCROLL
+    LTEXT           "&Copyright:", -1, 10, 69, 92, 9
+    EDITTEXT        IDC_COPYRIGHT, 105, 67, 210, 13, ES_AUTOHSCROLL
+    LTEXT           "&Website:", -1, 10, 88, 92, 9
+    EDITTEXT        IDC_APPURL, 105, 86, 210, 13, ES_AUTOHSCROLL
+    LTEXT           "&Install for:", -1, 10, 109, 92, 9
+    COMBOBOX        IDC_PRIVILEGES, 105, 107, 210, 60, CBS_DROPDOWNLIST | WS_TABSTOP
+    LTEXT           "Default install &folder:", -1, 10, 130, 92, 9
+    EDITTEXT        IDC_DEFAULTDIR, 105, 128, 330, 13, ES_AUTOHSCROLL
+    LTEXT           "Constants:  {userpf}  {pf}  {localappdata}  {appdata}  {commonappdata}  {userdocs}", -1, 105, 144, 330, 9
+    LTEXT           "&Output file:", -1, 10, 164, 92, 9
+    EDITTEXT        IDC_OUTPUT, 105, 162, 270, 13, ES_AUTOHSCROLL
+    PUSHBUTTON      "B&rowse...", IDC_OUTPUT_BROWSE, 380, 161, 55, 15
+    LTEXT           "Relative paths are relative to the project file.", -1, 105, 178, 330, 9
+END
+
+IDD_PAGE_FILES DIALOGEX 0, 0, 446, 200
+STYLE DS_SETFONT | DS_CONTROL | WS_CHILD
+FONT 9, "Segoe UI", 400, 0, 0x1
+BEGIN
+    CONTROL         "", IDC_LIST, "SysListView32", LVS_REPORT | LVS_SHOWSELALWAYS | LVS_SINGLESEL | WS_BORDER | WS_TABSTOP, 10, 10, 360, 168
+    PUSHBUTTON      "Add &Files...", IDC_ADD, 378, 10, 60, 15
+    PUSHBUTTON      "Add F&older...", IDC_ADD_FOLDER, 378, 29, 60, 15
+    PUSHBUTTON      "&Edit...", IDC_EDIT, 378, 52, 60, 15
+    PUSHBUTTON      "&Remove", IDC_REMOVE, 378, 71, 60, 15
+    PUSHBUTTON      "Move &Up", IDC_UP, 378, 94, 60, 15
+    PUSHBUTTON      "Move &Down", IDC_DOWN, 378, 113, 60, 15
+    LTEXT           "Tip: drag files or folders from Explorer onto this list.", -1, 10, 183, 360, 9
+END
+
+IDD_PAGE_SHORTCUTS DIALOGEX 0, 0, 446, 200
+STYLE DS_SETFONT | DS_CONTROL | WS_CHILD
+FONT 9, "Segoe UI", 400, 0, 0x1
+BEGIN
+    CONTROL         "", IDC_LIST, "SysListView32", LVS_REPORT | LVS_SHOWSELALWAYS | LVS_SINGLESEL | WS_BORDER | WS_TABSTOP, 10, 10, 360, 168
+    PUSHBUTTON      "&Add...", IDC_ADD, 378, 10, 60, 15
+    PUSHBUTTON      "&Edit...", IDC_EDIT, 378, 29, 60, 15
+    PUSHBUTTON      "&Remove", IDC_REMOVE, 378, 48, 60, 15
+    PUSHBUTTON      "Move &Up", IDC_UP, 378, 71, 60, 15
+    PUSHBUTTON      "Move &Down", IDC_DOWN, 378, 90, 60, 15
+    LTEXT           "Shortcuts are .lnk files on the desktop, in the Start Menu or in the Startup folder.", -1, 10, 183, 360, 9
+END
+
+IDD_PAGE_RUN DIALOGEX 0, 0, 446, 200
+STYLE DS_SETFONT | DS_CONTROL | WS_CHILD
+FONT 9, "Segoe UI", 400, 0, 0x1
+BEGIN
+    CONTROL         "", IDC_LIST, "SysListView32", LVS_REPORT | LVS_SHOWSELALWAYS | LVS_SINGLESEL | WS_BORDER | WS_TABSTOP, 10, 10, 360, 168
+    PUSHBUTTON      "&Add...", IDC_ADD, 378, 10, 60, 15
+    PUSHBUTTON      "&Edit...", IDC_EDIT, 378, 29, 60, 15
+    PUSHBUTTON      "&Remove", IDC_REMOVE, 378, 48, 60, 15
+    PUSHBUTTON      "Move &Up", IDC_UP, 378, 71, 60, 15
+    PUSHBUTTON      "Move &Down", IDC_DOWN, 378, 90, 60, 15
+    LTEXT           "Programs can run during installation, from a checkbox on the Finish page, or before uninstalling.", -1, 10, 183, 360, 9
+END
+
+IDD_PAGE_OPTIONS DIALOGEX 0, 0, 446, 200
+STYLE DS_SETFONT | DS_CONTROL | WS_CHILD
+FONT 9, "Segoe UI", 400, 0, 0x1
+BEGIN
+    LTEXT           "&License agreement:", -1, 10, 12, 98, 9
+    EDITTEXT        IDC_LICENSE, 110, 10, 265, 13, ES_AUTOHSCROLL
+    PUSHBUTTON      "Browse...", IDC_LICENSE_BROWSE, 380, 9, 55, 15
+    LTEXT           "Information &before install:", -1, 10, 31, 98, 9
+    EDITTEXT        IDC_INFO, 110, 29, 265, 13, ES_AUTOHSCROLL
+    PUSHBUTTON      "Browse...", IDC_INFO_BROWSE, 380, 28, 55, 15
+    LTEXT           "Setup &icon (.ico):", -1, 10, 52, 98, 9
+    EDITTEXT        IDC_SETUPICON, 110, 50, 238, 13, ES_AUTOHSCROLL
+    CONTROL         "", IDC_ICON_PREVIEW, "Static", SS_ICON | SS_CENTERIMAGE | SS_REALSIZECONTROL, 353, 46, 22, 20
+    PUSHBUTTON      "Browse...", IDC_ICON_BROWSE, 380, 49, 55, 15
+    LTEXT           "Wizard &color:", -1, 10, 77, 98, 9
+    CONTROL         "", IDC_COLOR_SWATCH, "Static", SS_SUNKEN, 110, 74, 40, 14
+    PUSHBUTTON      "C&hoose...", IDC_COLOR_PICK, 155, 73, 55, 15
+    PUSHBUTTON      "Defa&ult", IDC_COLOR_DEFAULT, 214, 73, 50, 15
+    LTEXT           "Co&mpression:", -1, 10, 98, 98, 9
+    COMBOBOX        IDC_COMPRESSION, 110, 96, 160, 80, CBS_DROPDOWNLIST | WS_TABSTOP
+    LTEXT           "Split data into &files of:", -1, 10, 117, 98, 9
+    EDITTEXT        IDC_SLICESIZE, 110, 115, 50, 13, ES_NUMBER | ES_AUTOHSCROLL
+    LTEXT           "MB   (empty = single .exe; split automatically above 4 GB)", -1, 165, 117, 275, 9
+    CONTROL         "Create an &uninstaller (uninstall.exe in the install folder)", IDC_UNINSTALLER, "Button", BS_AUTOCHECKBOX | WS_TABSTOP, 110, 136, 320, 10
+    CONTROL         "Show in Windows Settings > &Apps (writes the standard Uninstall registry key)", IDC_REGKEY, "Button", BS_AUTOCHECKBOX | WS_TABSTOP, 122, 150, 318, 10
+    LTEXT           "App I&D:", -1, 122, 166, 40, 9
+    EDITTEXT        IDC_APPID, 165, 164, 150, 13, ES_AUTOHSCROLL
+    LTEXT           "registry key name; keep it the same across versions", -1, 320, 166, 125, 18
+    CONTROL         "Let the user choose the install fol&der", IDC_ALLOWDIR, "Button", BS_AUTOCHECKBOX | WS_TABSTOP, 110, 184, 320, 10
+END
+
+IDD_PAGE_WEBUI DIALOGEX 0, 0, 446, 200
+STYLE DS_SETFONT | DS_CONTROL | WS_CHILD
+FONT 9, "Segoe UI", 400, 0, 0x1
+BEGIN
+    LTEXT           "Use your own HTML, CSS and JavaScript instead of the classic UI (shown with Microsoft Edge WebView2). Each folder must contain index.html; leave a folder empty to keep the classic UI.", -1, 10, 7, 425, 18
+    GROUPBOX        "Installer", -1, 10, 29, 425, 50
+    LTEXT           "&Folder:", -1, 20, 44, 50, 9
+    EDITTEXT        IDC_WEBUI_DIR, 75, 42, 290, 13, ES_AUTOHSCROLL
+    PUSHBUTTON      "Browse...", IDC_WEBUI_BROWSE, 370, 41, 55, 15
+    LTEXT           "Window &size:", -1, 20, 62, 50, 9
+    EDITTEXT        IDC_WEBUI_W, 75, 60, 40, 13, ES_NUMBER | ES_AUTOHSCROLL
+    CTEXT           "x", -1, 117, 62, 10, 9
+    EDITTEXT        IDC_WEBUI_H, 129, 60, 40, 13, ES_NUMBER | ES_AUTOHSCROLL
+    LTEXT           "pixels at 100% scaling (default 640 x 460)", -1, 175, 62, 200, 9
+    GROUPBOX        "Uninstaller", -1, 10, 83, 425, 50
+    LTEXT           "F&older:", -1, 20, 98, 50, 9
+    EDITTEXT        IDC_UWEBUI_DIR, 75, 96, 290, 13, ES_AUTOHSCROLL
+    PUSHBUTTON      "Browse...", IDC_UWEBUI_BROWSE, 370, 95, 55, 15
+    LTEXT           "Si&ze:", -1, 20, 116, 50, 9
+    EDITTEXT        IDC_UWEBUI_W, 75, 114, 40, 13, ES_NUMBER | ES_AUTOHSCROLL
+    CTEXT           "x", -1, 117, 116, 10, 9
+    EDITTEXT        IDC_UWEBUI_H, 129, 114, 40, 13, ES_NUMBER | ES_AUTOHSCROLL
+    LTEXT           "pixels (default: same as the installer)", -1, 175, 116, 200, 9
+    CONTROL         "Fall &back to the classic UI when WebView2 is not available", IDC_WEBUI_FALLBACK, "Button", BS_AUTOCHECKBOX | WS_TABSTOP, 10, 140, 420, 10
+    LTEXT           "Otherwise setup says the WebView2 Runtime is required and offers to download it.", -1, 22, 152, 410, 9
+    LTEXT           "Pages can also run commands, expand {app}-style paths and delete leftover data (setup.exec, setup.expand, setup.deletePath).", -1, 10, 167, 425, 9
+    LTEXT           "Test with /WEBDEVTOOLS (F12) or /NATIVEUI. API: WEBUI.md. Examples: example\\webui and example\\uninstallui.", -1, 10, 181, 425, 9
+END
+
+// ---------------------------------------------------------------------------
+IDD_EDIT_FILE DIALOGEX 0, 0, 330, 112
+STYLE DS_SETFONT | DS_MODALFRAME | DS_CENTER | WS_POPUP | WS_CAPTION | WS_SYSMENU
+CAPTION "Files"
+FONT 9, "Segoe UI", 400, 0, 0x1
+BEGIN
+    LTEXT           "&Source:", -1, 10, 12, 62, 9
+    EDITTEXT        IDC_E_SOURCE, 75, 10, 245, 13, ES_AUTOHSCROLL
+    PUSHBUTTON      "&File...", IDC_E_SOURCE_FILE, 75, 27, 50, 14
+    PUSHBUTTON      "F&older...", IDC_E_SOURCE_FOLDER, 129, 27, 50, 14
+    LTEXT           "Wildcards allowed, e.g. bin\\*.dll", -1, 185, 30, 135, 9
+    LTEXT           "&Destination:", -1, 10, 52, 62, 9
+    EDITTEXT        IDC_E_DEST, 75, 50, 245, 13, ES_AUTOHSCROLL
+    CONTROL         "Include &subfolders", IDC_E_RECURSE, "Button", BS_AUTOCHECKBOX | WS_TABSTOP, 75, 68, 150, 10
+    DEFPUSHBUTTON   "OK", IDOK, 214, 90, 50, 14
+    PUSHBUTTON      "Cancel", IDCANCEL, 270, 90, 50, 14
+END
+
+IDD_EDIT_SHORTCUT DIALOGEX 0, 0, 330, 166
+STYLE DS_SETFONT | DS_MODALFRAME | DS_CENTER | WS_POPUP | WS_CAPTION | WS_SYSMENU
+CAPTION "Shortcut"
+FONT 9, "Segoe UI", 400, 0, 0x1
+BEGIN
+    LTEXT           "&Name:", -1, 10, 12, 62, 9
+    EDITTEXT        IDC_E_NAME, 75, 10, 245, 13, ES_AUTOHSCROLL
+    LTEXT           "&Location:", -1, 10, 31, 62, 9
+    COMBOBOX        IDC_E_LOCATION, 75, 29, 120, 60, CBS_DROPDOWNLIST | WS_TABSTOP
+    LTEXT           "&Target:", -1, 10, 50, 62, 9
+    COMBOBOX        IDC_E_TARGET, 75, 48, 245, 120, CBS_DROPDOWN | CBS_AUTOHSCROLL | WS_VSCROLL | WS_TABSTOP
+    LTEXT           "&Parameters:", -1, 10, 69, 62, 9
+    EDITTEXT        IDC_E_PARAMS, 75, 67, 245, 13, ES_AUTOHSCROLL
+    LTEXT           "Checkbox te&xt:", -1, 10, 88, 62, 9
+    EDITTEXT        IDC_E_DESC, 75, 86, 245, 13, ES_AUTOHSCROLL
+    CONTROL         "Let the user choose whether to create it (&optional)", IDC_E_OPTIONAL, "Button", BS_AUTOCHECKBOX | WS_TABSTOP, 75, 106, 240, 10
+    CONTROL         "&Unchecked by default", IDC_E_UNCHECKED, "Button", BS_AUTOCHECKBOX | WS_TABSTOP, 87, 120, 228, 10
+    DEFPUSHBUTTON   "OK", IDOK, 214, 144, 50, 14
+    PUSHBUTTON      "Cancel", IDCANCEL, 270, 144, 50, 14
+END
+
+IDD_EDIT_RUN DIALOGEX 0, 0, 330, 200
+STYLE DS_SETFONT | DS_MODALFRAME | DS_CENTER | WS_POPUP | WS_CAPTION | WS_SYSMENU
+CAPTION "Run Program"
+FONT 9, "Segoe UI", 400, 0, 0x1
+BEGIN
+    LTEXT           "&When:", -1, 10, 12, 62, 9
+    COMBOBOX        IDC_E_WHEN, 75, 10, 245, 60, CBS_DROPDOWNLIST | WS_TABSTOP
+    LTEXT           "&Program:", -1, 10, 31, 62, 9
+    COMBOBOX        IDC_E_FILENAME, 75, 29, 245, 120, CBS_DROPDOWN | CBS_AUTOHSCROLL | WS_VSCROLL | WS_TABSTOP
+    LTEXT           "P&arameters:", -1, 10, 50, 62, 9
+    EDITTEXT        IDC_E_PARAMS, 75, 48, 245, 13, ES_AUTOHSCROLL
+    LTEXT           "Wor&king folder:", -1, 10, 69, 62, 9
+    EDITTEXT        IDC_E_WORKDIR, 75, 67, 245, 13, ES_AUTOHSCROLL
+    LTEXT           "Status te&xt:", IDC_E_DESC_LABEL, 10, 88, 62, 9
+    EDITTEXT        IDC_E_DESC, 75, 86, 245, 13, ES_AUTOHSCROLL
+    CONTROL         "Wait until it &finishes", IDC_E_WAIT, "Button", BS_AUTOCHECKBOX | WS_TABSTOP, 75, 106, 240, 10
+    CONTROL         "&Hide its window", IDC_E_HIDDEN, "Button", BS_AUTOCHECKBOX | WS_TABSTOP, 75, 120, 240, 10
+    CONTROL         "Checkbox is &checked by default", IDC_E_CHECKED, "Button", BS_AUTOCHECKBOX | WS_TABSTOP, 75, 134, 240, 10
+    CONTROL         "&Skip during silent installs", IDC_E_SKIPSILENT, "Button", BS_AUTOCHECKBOX | WS_TABSTOP, 75, 148, 240, 10
+    CONTROL         "Keep &administrator rights (admin installs only)", IDC_E_ASADMIN, "Button", BS_AUTOCHECKBOX | WS_TABSTOP, 75, 162, 240, 10
+    DEFPUSHBUTTON   "OK", IDOK, 214, 180, 50, 14
+    PUSHBUTTON      "Cancel", IDCANCEL, 270, 180, 50, 14
+END
+
+// ---------------------------------------------------------------------------
+VS_VERSION_INFO VERSIONINFO
+ FILEVERSION 2,0,0,0
+ PRODUCTVERSION 2,0,0,0
+ FILEFLAGSMASK VS_FFI_FILEFLAGSMASK
+ FILEOS VOS_NT_WINDOWS32
+ FILETYPE VFT_APP
+BEGIN
+    BLOCK "StringFileInfo"
+    BEGIN
+        BLOCK "040904b0"
+        BEGIN
+            VALUE "FileDescription", "SetupBuilder"
+            VALUE "FileVersion", "2.0.0.0"
+            VALUE "ProductName", "SetupBuilder"
+            VALUE "ProductVersion", "2.0.0.0"
+            VALUE "OriginalFilename", "SetupBuilder.exe"
+        END
+    END
+    BLOCK "VarFileInfo"
+    BEGIN
+        VALUE "Translation", 0x409, 1200
+    END
+END

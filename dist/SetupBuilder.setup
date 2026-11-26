@@ -1,0 +1,49 @@
+; Installer for SetupBuilder itself, built with SetupBuilder.
+; Build:  SetupBuilderCmd.exe dist\SetupBuilder.setup   (build.cmd does this as its last step)
+
+[Setup]
+AppId=SetupBuilder
+AppName=SetupBuilder
+AppVersion=2.1.0
+AppPublisher=SetupBuilder
+AppCopyright=Copyright (c) 2026
+DefaultDirName={userpf}\SetupBuilder
+PrivilegesRequired=lowest
+OutputFile=Output\SetupBuilderSetup.exe
+SetupIcon=..\builder.ico
+WizardColor=#0A58C2
+Compression=lzms
+Uninstaller=yes
+CreateUninstallRegKey=yes
+AllowChangeDir=yes
+CustomUI=ui
+CustomUISize=760x500
+UninstallCustomUI=uninstallui
+UninstallCustomUISize=640x440
+CustomUIFallback=yes
+
+[Files]
+Source: "..\SetupBuilder.exe"; DestDir: "{app}"
+Source: "..\SetupBuilderCmd.exe"; DestDir: "{app}"
+Source: "..\WEBUI.md"; DestDir: "{app}"
+Source: "README.txt"; DestDir: "{app}"
+Source: "THIRD-PARTY-NOTICES.txt"; DestDir: "{app}"
+Source: "tools\*.cmd"; DestDir: "{app}\tools"
+; Example projects (installed per user, so they can be built in place)
+Source: "..\example\*.setup"; DestDir: "{app}\Examples"
+Source: "..\example\LICENSE.txt"; DestDir: "{app}\Examples"
+Source: "..\example\app\*"; DestDir: "{app}\Examples\app"; Flags: recursesubdirs
+Source: "..\example\webui\*"; DestDir: "{app}\Examples\webui"; Flags: recursesubdirs
+Source: "..\example\uninstallui\*"; DestDir: "{app}\Examples\uninstallui"; Flags: recursesubdirs
+
+[Shortcuts]
+Name: "SetupBuilder"; Location: startmenu; Target: "{app}\SetupBuilder.exe"
+Name: "SetupBuilder"; Location: desktop; Target: "{app}\SetupBuilder.exe"; Flags: optional unchecked
+
+[Run]
+Filename: "{app}\tools\associate.cmd"; Description: "Open .setup project files with SetupBuilder"; Flags: postinstall hidewindow
+Filename: "{app}\SetupBuilder.exe"; Parameters: """{app}\Examples\CounterWeb.setup"""; Description: "Launch SetupBuilder with an example project"; Flags: postinstall nowait
+Filename: "{app}\README.txt"; Description: "View the README"; Flags: postinstall unchecked
+
+[UninstallRun]
+Filename: "{app}\tools\unassociate.cmd"; Flags: hidewindow

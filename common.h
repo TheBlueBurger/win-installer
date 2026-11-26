@@ -1,0 +1,245 @@
+// Definitions shared by SetupBuilder (builder.cpp) and the installer stub (stub.cpp).
+#pragma once
+#ifndef UNICODE
+#define UNICODE
+#endif
+#ifndef _UNICODE
+#define _UNICODE
+#endif
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
+#include <windows.h>
+#include <cstdint>
+#include <cstring>
+#include <cwctype>
+#include <map>
+#include <string>
+#include <vector>
+
+namespace sp {
+
+// ---------------------------------------------------------------------------
+// Payload layout. The compressed chunks are appended to the installer
+// executable after the PE image (so they are never mapped into memory),
+// followed by the chunk table and a fixed-size footer:
+//
+//   [PE image][chunk 0][chunk 1]...[ChunkInfo table][pad to 8][PayloadFooter]
+//   [optional Authenticode certificate table appended by signtool]
+//
+// Windows refuses to start an .exe of 4 GiB or more, so larger payloads
+// (or any payload when DiskSliceSize is set) are written to slice files next
+// to the installer instead: "<name>-1.bin", "<name>-2.bin", ... The chunk
+// table and footer always stay in the .exe; chunk offsets are then offsets
+// into the concatenation of the slice files.
+//
+// Concatenating the decompressed chunks yields a tar stream.
+// ---------------------------------------------------------------------------
+#pragma pack(push, 1)
+struct PayloadFooter {
+    char magic[8];         // "SPKFOOT3"
+    uint32_t algorithm;    // 0 = stored, otherwise COMPRESS_ALGORITHM_*
+    uint32_t chunkCount;
+    uint64_t rawSize;      // total size of the tar stream
+    uint64_t dataOffset;   // file offset of the first chunk in the .exe (0 when sliced)
+    uint64_t tableOffset;  // file offset of ChunkInfo[chunkCount] in the .exe
+    uint32_t sliceCount;   // 0 = data is inside the .exe
+    uint32_t reserved;
+    uint64_t sliceSize;    // bytes per slice file (the last one may be shorter)
+};
+struct ChunkInfo {
+    uint32_t compSize;
+    uint32_t rawSize;
+    uint32_t stored;       // 1 = chunk kept uncompressed (did not shrink)
+    uint32_t crc32;        // CRC-32 of the chunk's bytes as stored in the file
+};
+#pragma pack(pop)
+static_assert(sizeof(PayloadFooter) % 8 == 0, "footer must keep 8-byte alignment for signing");
+
+constexpr char kFooterMagic[8] = {'S', 'P', 'K', 'F', 'O', 'O', 'T', '3'};
+constexpr uint64_t kMaxExeSize = 0xFFFFFFFFull;          // Windows will not start a 4 GiB .exe
+constexpr uint64_t kExeReserve = 16ull << 20;             // room for chunk table, footer and a signature
+constexpr uint64_t kDefaultSliceSize = 2048ull << 20;     // 2 GiB slice files by default
+constexpr uint32_t kChunkSize = 64u << 20;
+constexpr WORD kResLang = MAKELANGID(LANG_NEUTRAL, SUBLANG_NEUTRAL);
+constexpr const wchar_t* kResConfig = L"CONFIG";
+constexpr const wchar_t* kResLicense = L"LICENSE";
+constexpr const wchar_t* kResInfo = L"INFO";
+constexpr const wchar_t* kResUninstaller = L"UNINST";  // prebuilt uninstall.exe (stub without payload)
+constexpr const wchar_t* kResWebUi = L"WEBUI";         // optional custom HTML user interface
+
+// WEBUI resource: UiHeader followed by the (compressed) file blob. The raw blob
+// is a sequence of { uint32 pathBytes, uint32 dataBytes, UTF-8 path using '/',
+// data } records.
+#pragma pack(push, 1)
+struct UiHeader {
+    char magic[4];       // "SPUI"
+    uint32_t algorithm;  // 0 = stored, otherwise COMPRESS_ALGORITHM_*
+    uint64_t rawSize;
+};
+#pragma pack(pop)
+constexpr char kUiMagic[4] = {'S', 'P', 'U', 'I'};
+constexpr uint64_t kMaxUiSize = 256ull << 20;
+constexpr wchar_t kSep = L'\x1F';
+
+inline uint32_t Crc32(const BYTE* p, size_t n, uint32_t crc = 0) {
+    static const auto table = [] {
+        struct T { uint32_t v[256]; } t{};
+        for (uint32_t i = 0; i < 256; ++i) {
+            uint32_t c = i;
+            for (int k = 0; k < 8; ++k) c = (c & 1) ? 0xEDB88320u ^ (c >> 1) : c >> 1;
+            t.v[i] = c;
+        }
+        return t;
+    }();
+    crc = ~crc;
+    for (size_t i = 0; i < n; ++i) crc = table.v[(crc ^ p[i]) & 0xFF] ^ (crc >> 8);
+    return ~crc;
+}
+
+// ---------------------------------------------------------------------------
+// String helpers
+// ---------------------------------------------------------------------------
+inline std::wstring Utf8ToWide(const std::string& s) {
+    if (s.empty()) return {};
+    int n = MultiByteToWideChar(CP_UTF8, 0, s.data(), (int)s.size(), nullptr, 0);
+    std::wstring w(n, L'\0');
+    MultiByteToWideChar(CP_UTF8, 0, s.data(), (int)s.size(), w.data(), n);
+    return w;
+}
+
+inline std::string WideToUtf8(const std::wstring& w) {
+    if (w.empty()) return {};
+    int n = WideCharToMultiByte(CP_UTF8, 0, w.data(), (int)w.size(), nullptr, 0, nullptr, nullptr);
+    std::string s(n, '\0');
+    WideCharToMultiByte(CP_UTF8, 0, w.data(), (int)w.size(), s.data(), n, nullptr, nullptr);
+    return s;
+}
+
+// Decodes UTF-16LE (with BOM), UTF-8 (with or without BOM) or ANSI text.
+inline std::wstring DecodeText(const BYTE* d, size_t n) {
+    if (n >= 2 && d[0] == 0xFF && d[1] == 0xFE) {
+        std::wstring w((n - 2) / 2, L'\0');
+        memcpy(w.data(), d + 2, w.size() * sizeof(wchar_t));
+        return w;
+    }
+    if (n >= 3 && d[0] == 0xEF && d[1] == 0xBB && d[2] == 0xBF) { d += 3; n -= 3; }
+    if (!n) return {};
+    UINT cp = CP_UTF8;
+    int len = MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS, (LPCCH)d, (int)n, nullptr, 0);
+    if (len <= 0) {
+        cp = CP_ACP;
+        len = MultiByteToWideChar(CP_ACP, 0, (LPCCH)d, (int)n, nullptr, 0);
+    }
+    std::wstring w(len, L'\0');
+    MultiByteToWideChar(cp, 0, (LPCCH)d, (int)n, w.data(), len);
+    return w;
+}
+
+inline std::wstring Trim(const std::wstring& s) {
+    size_t a = 0, b = s.size();
+    while (a < b && iswspace(s[a])) ++a;
+    while (b > a && iswspace(s[b - 1])) --b;
+    return s.substr(a, b - a);
+}
+
+inline std::wstring Lower(std::wstring s) {
+    for (auto& c : s) c = (wchar_t)towlower(c);
+    return s;
+}
+
+inline bool IEquals(const std::wstring& a, const std::wstring& b) { return _wcsicmp(a.c_str(), b.c_str()) == 0; }
+
+inline bool IStartsWith(const std::wstring& s, const std::wstring& prefix) {
+    return s.size() >= prefix.size() && _wcsnicmp(s.c_str(), prefix.c_str(), prefix.size()) == 0;
+}
+
+inline std::vector<std::wstring> Split(const std::wstring& s, wchar_t sep) {
+    std::vector<std::wstring> out;
+    size_t start = 0;
+    for (;;) {
+        size_t p = s.find(sep, start);
+        out.push_back(s.substr(start, p == std::wstring::npos ? std::wstring::npos : p - start));
+        if (p == std::wstring::npos) break;
+        start = p + 1;
+    }
+    return out;
+}
+
+inline std::vector<std::wstring> Words(const std::wstring& s) {
+    std::vector<std::wstring> out;
+    std::wstring cur;
+    for (wchar_t c : s) {
+        if (iswspace(c)) { if (!cur.empty()) out.push_back(cur), cur.clear(); }
+        else cur += c;
+    }
+    if (!cur.empty()) out.push_back(cur);
+    return out;
+}
+
+inline bool HasFlag(const std::wstring& flags, const wchar_t* flag) {
+    for (auto& w : Words(flags)) if (IEquals(w, flag)) return true;
+    return false;
+}
+
+// ---------------------------------------------------------------------------
+// Setup configuration (serialized into the CONFIG resource)
+// ---------------------------------------------------------------------------
+struct RunEntry {
+    std::wstring file, params, workDir, desc, flags;
+    int line = 0;  // project file line (builder diagnostics only)
+};
+
+struct ShortcutEntry {
+    std::wstring name, location, target, params, workDir, icon, desc, flags;
+    int line = 0;
+};
+
+struct Config {
+    std::map<std::wstring, std::wstring> values;
+    std::vector<RunEntry> run, uninstallRun;
+    std::vector<ShortcutEntry> shortcuts;
+
+    std::wstring Get(const std::wstring& key, const std::wstring& def = L"") const {
+        auto it = values.find(key);
+        return it == values.end() ? def : it->second;
+    }
+    bool GetBool(const std::wstring& key, bool def = false) const {
+        auto it = values.find(key);
+        if (it == values.end()) return def;
+        std::wstring v = Lower(it->second);
+        return v == L"yes" || v == L"true" || v == L"1";
+    }
+
+    std::wstring Serialize() const {
+        std::wstring s;
+        auto line = [&](const wchar_t* tag, std::initializer_list<const std::wstring*> fields) {
+            s += tag;
+            for (auto* f : fields) { s += kSep; s += *f; }
+            s += L'\n';
+        };
+        for (auto& [k, v] : values) line(L"V", {&k, &v});
+        for (auto& r : run) line(L"R", {&r.file, &r.params, &r.workDir, &r.desc, &r.flags});
+        for (auto& r : uninstallRun) line(L"U", {&r.file, &r.params, &r.workDir, &r.desc, &r.flags});
+        for (auto& c : shortcuts)
+            line(L"S", {&c.name, &c.location, &c.target, &c.params, &c.workDir, &c.icon, &c.desc, &c.flags});
+        return s;
+    }
+
+    void Deserialize(const std::wstring& text) {
+        for (auto& ln : Split(text, L'\n')) {
+            auto f = Split(ln, kSep);
+            if (f.empty()) continue;
+            f.resize(9);
+            if (f[0] == L"V") values[f[1]] = f[2];
+            else if (f[0] == L"R") run.push_back({f[1], f[2], f[3], f[4], f[5]});
+            else if (f[0] == L"U") uninstallRun.push_back({f[1], f[2], f[3], f[4], f[5]});
+            else if (f[0] == L"S") shortcuts.push_back({f[1], f[2], f[3], f[4], f[5], f[6], f[7], f[8]});
+        }
+    }
+};
+
+}  // namespace sp

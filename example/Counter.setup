@@ -1,0 +1,83 @@
+; ===========================================================================
+;  SetupBuilder project file
+;  Edit/build in the GUI:   SetupBuilder.exe Counter.setup
+;  Build from a script:     SetupBuilderCmd.exe Counter.setup [/O<out.exe>] [/Q]
+;  (Saving from the GUI rewrites this file without these comments.)
+;
+;  Relative paths are relative to this file. Lines starting with ';' are
+;  comments. Entry lines use   Name: value; Name: "quoted ""value""";
+;
+;  Constants usable in DefaultDirName, [Run] and [Shortcuts]:
+;    {app}  install folder       {src}  folder containing setup.exe
+;    {pf} {pf32} {userpf}        {localappdata} {appdata} {commonappdata}
+;    {desktop} {commondesktop} {programs} {commonprograms} {startup}
+;    {commonstartup} {userdocs}  {win} {sys} {tmp}       {{ = literal {
+;
+;  Installer command line:  /S  /DIR="path"  /NORUN  /LOG="file"  /?
+;  Uninstaller:             uninstall.exe [/S]
+; ===========================================================================
+
+[Setup]
+AppName=Counter
+AppVersion=1.0.0
+AppPublisher=Example Software
+AppCopyright=Copyright (c) 2026 Example Software
+; Default: {userpf}\<AppName> for "lowest", {pf}\<AppName> for "admin"
+DefaultDirName={userpf}\Counter
+; lowest = per-user install, no UAC prompt;  admin = UAC prompt, all users
+PrivilegesRequired=lowest
+OutputFile=Output\CounterSetup.exe
+; .txt (UTF-8/UTF-16/ANSI) or .rtf
+LicenseFile=LICENSE.txt
+;InfoBeforeFile=app\README.txt
+; Optional .ico file; default is the Windows software-installer icon
+;SetupIcon=setup.ico
+WizardColor=#0058B0
+; lzms (best) | xpress_huff | xpress | mszip | none
+Compression=lzms
+; Windows cannot run an .exe of 4 GiB or more, so bigger installers are split
+; automatically into CounterSetup-1.bin, -2.bin, ... (2 GB each) next to the
+; .exe. Set a size in MB to always split, e.g. for upload limits or FAT32:
+;DiskSliceSize=1024
+; Writes uninstall.exe + uninstall.dat into the app folder
+Uninstaller=yes
+; Lists the app in Settings > Apps (Add or remove programs) via the standard
+; Uninstall registry key (HKCU for per-user installs, HKLM for admin installs).
+; This is the only registry write; set to "no" for a registry-free install.
+CreateUninstallRegKey=yes
+; Registry key name. Keep it identical across versions so upgrades replace the
+; existing entry and reuse the previous install folder. Default: AppName.
+AppId=ExampleSoftware.Counter
+; Optional support link shown in Settings > Apps
+;AppURL=https://example.com
+; Optional HTML/CSS/JS user interface instead of this classic wizard
+; (see CounterWeb.setup, webui\ and ..\WEBUI.md):
+;CustomUI=webui
+;CustomUISize=760x500
+;CustomUIFallback=yes
+AllowChangeDir=yes
+
+[Files]
+; Source may use wildcards in the file name. DestDir must be inside {app}.
+; Flags: recursesubdirs
+Source: "app\*"; DestDir: "{app}"; Flags: recursesubdirs
+
+[Shortcuts]
+; Location: desktop | startmenu | startup     Flags: optional unchecked
+; "optional" shortcuts appear as checkboxes on the Additional Tasks page.
+Name: "Counter"; Location: startmenu; Target: "{app}\Counter.exe"
+Name: "Counter"; Location: desktop; Target: "{app}\Counter.exe"; Flags: optional unchecked
+
+[Run]
+; Without "postinstall" an entry runs during installation (waits unless "nowait").
+; With "postinstall" it becomes a checkbox on the Finish page.
+; Flags: postinstall unchecked nowait hidewindow skipifsilent
+;        runascurrentuser (postinstall: keep admin rights)
+;        runasoriginaluser (non-postinstall + nowait: drop admin rights)
+;Filename: "{app}\vc_redist.x64.exe"; Parameters: "/install /quiet /norestart"; Description: "Installing runtime..."; Flags: hidewindow
+Filename: "{app}\Counter.exe"; Description: "&Launch Counter"; Flags: postinstall nowait
+Filename: "{app}\README.txt"; Description: "View the &README file"; Flags: postinstall unchecked
+
+[UninstallRun]
+; Runs (and is waited for) before files are removed.
+;Filename: "{sys}\taskkill.exe"; Parameters: "/im Counter.exe /f"; Flags: hidewindow

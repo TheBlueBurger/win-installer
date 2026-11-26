@@ -1,0 +1,9 @@
+* text=auto
+
+# cmd.exe misparses batch files with LF line endings
+*.cmd text eol=crlf
+*.bat text eol=crlf
+*.rc  text eol=crlf
+
+*.ico binary
+*.png binary

@@ -1,0 +1,47 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta http-equiv="Content-Security-Policy" content="default-src 'self'; img-src 'self' data:">
+  <title>Setup</title>
+  <link rel="stylesheet" href="style.css">
+</head>
+<body>
+  <aside class="side">
+    <div class="brand">
+      <svg class="logo" viewBox="0 0 48 48" aria-hidden="true">
+        <rect x="6" y="10" width="36" height="30" rx="6" fill="rgba(255,255,255,.18)"/>
+        <rect x="6" y="10" width="36" height="9" rx="4" fill="rgba(255,255,255,.35)"/>
+        <path d="M24 22v11m0 0-5-5m5 5 5-5" stroke="#fff" stroke-width="3" fill="none" stroke-linecap="round" stroke-linejoin="round"/>
+      </svg>
+      <h1 id="app-name"></h1>
+      <p id="app-version"></p>
+    </div>
+    <ol class="steps" id="steps"></ol>
+    <p class="publisher" id="publisher"></p>
+  </aside>
+
+  <main>
+    <section id="page" class="page"></section>
+    <footer>
+      <button id="back" class="secondary" type="button">Back</button>
+      <span class="spacer"></span>
+      <button id="cancel" class="secondary" type="button">Cancel</button>
+      <button id="next" class="primary" type="button">Next</button>
+    </footer>
+  </main>
+
+  <div class="modal" id="modal" hidden>
+    <div class="dialog" role="dialog" aria-modal="true" aria-labelledby="modal-title">
+      <h2 id="modal-title"></h2>
+      <p id="modal-text"></p>
+      <div class="actions">
+        <button id="modal-no" class="secondary" type="button">No</button>
+        <button id="modal-yes" class="primary" type="button">Yes</button>
+      </div>
+    </div>
+  </div>
+
+  <script src="app.js"></script>
+</body>
+</html>
