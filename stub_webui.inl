@@ -907,8 +907,28 @@ static bool StartWebView(HWND h) {
     return true;
 }
 
+// True when Windows' "app mode" is dark: the same setting the page sees as
+// prefers-color-scheme.
+static bool SystemAppsUseDarkTheme() {
+    DWORD light = 1, size = sizeof(light);
+    RegGetValueW(HKEY_CURRENT_USER, L"Software\\Microsoft\\Windows\\CurrentVersion\\Themes\\Personalize",
+                 L"AppsUseLightTheme", RRF_RT_REG_DWORD, nullptr, &light, &size);
+    return light == 0;
+}
+
+// Gives the window a dark or light title bar to match the page.
+// DWMWA_USE_IMMERSIVE_DARK_MODE is 20 from Windows 10 20H1 on, and 19 before that.
+static void ApplyTitleBarTheme(HWND h) {
+    BOOL dark = SystemAppsUseDarkTheme();
+    if (FAILED(DwmSetWindowAttribute(h, 20, &dark, sizeof(dark))))
+        DwmSetWindowAttribute(h, 19, &dark, sizeof(dark));
+}
+
 static LRESULT CALLBACK WebWndProc(HWND h, UINT msg, WPARAM wp, LPARAM lp) {
     switch (msg) {
+    case WM_SETTINGCHANGE:
+        if (lp && !lstrcmpiW((LPCWSTR)lp, L"ImmersiveColorSet")) ApplyTitleBarTheme(h);
+        break;
     case WM_SIZE:
         if (gw.ctrl) { RECT r; GetClientRect(h, &r); gw.ctrl->put_Bounds(r); }
         return 0;
@@ -1045,7 +1065,8 @@ static bool RunWebUi(int& rc) {
     wc.lpfnWndProc = WebWndProc;
     wc.hInstance = g.inst;
     wc.hCursor = LoadCursorW(nullptr, IDC_ARROW);
-    wc.hbrBackground = (HBRUSH)GetStockObject(WHITE_BRUSH);
+    // Shown for a moment before the page paints, so match the theme.
+    wc.hbrBackground = SystemAppsUseDarkTheme() ? CreateSolidBrush(RGB(32, 32, 32)) : (HBRUSH)GetStockObject(WHITE_BRUSH);
     wc.lpszClassName = L"SetupWebWindow";
     RegisterClassExW(&wc);
 
@@ -1055,6 +1076,7 @@ static bool RunWebUi(int& rc) {
                              nullptr, nullptr, g.inst, nullptr);
     if (!h) { gw.failReason = L"could not create the window"; return false; }
     gw.wnd = g.wnd = h;
+    ApplyTitleBarTheme(h);
     g.dpi = GetDpiForWindow(h);
     HICON big = LoadSetupIcon(GetSystemMetricsForDpi(SM_CXICON, g.dpi));
     HICON smallIcon = LoadSetupIcon(GetSystemMetricsForDpi(SM_CXSMICON, g.dpi));

@@ -21,6 +21,7 @@
 #include <wrl.h>
 #include <wrl/client.h>
 #include <WebView2.h>
+#include <dwmapi.h>
 #include <algorithm>
 #include <atomic>
 #include <cwchar>
@@ -37,6 +38,7 @@
 #pragma comment(lib, "msimg32.lib")
 #pragma comment(lib, "version.lib")
 #pragma comment(lib, "shlwapi.lib")
+#pragma comment(lib, "dwmapi.lib")
 #pragma comment(lib, "WebView2LoaderStatic.lib")
 
 using namespace sp;
