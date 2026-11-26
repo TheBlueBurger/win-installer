@@ -5,8 +5,10 @@
 AppId=SetupBuilder
 AppName=SetupBuilder
 AppVersion=2.1.0
-AppPublisher=SetupBuilder
-AppCopyright=Copyright (c) 2026
+AppPublisher=TheBlueBurger
+AppCopyright=Copyright (c) 2026 TheBlueBurger
+AppURL=https://github.com/TheBlueBurger/win-installer
+LicenseFile=..\LICENSE
 DefaultDirName={userpf}\SetupBuilder
 PrivilegesRequired=lowest
 OutputFile=Output\SetupBuilderSetup.exe
@@ -28,6 +30,7 @@ Source: "..\SetupBuilderCmd.exe"; DestDir: "{app}"
 Source: "..\WEBUI.md"; DestDir: "{app}"
 Source: "README.txt"; DestDir: "{app}"
 Source: "THIRD-PARTY-NOTICES.txt"; DestDir: "{app}"
+Source: "..\LICENSE"; DestDir: "{app}"
 Source: "tools\*.cmd"; DestDir: "{app}\tools"
 ; Example projects (installed per user, so they can be built in place)
 Source: "..\example\*.setup"; DestDir: "{app}\Examples"

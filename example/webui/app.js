@@ -16,6 +16,17 @@ function el(tag, props = {}, ...children) {
   for (const c of children) if (c != null) e.append(c);
   return e;
 }
+// License/info files are often hard-wrapped at ~80 columns; join such
+// paragraphs so they wrap to the box width. Short lines and lists are kept.
+function reflow(text) {
+  return text.replace(/\r/g, '').split(/\n{2,}/).map((par) => {
+    const lines = par.split('\n');
+    const wrapped = lines.length > 1 &&
+      lines.slice(0, -1).every((l) => l.trim().length >= 40) &&
+      !lines.some((l) => /^\s*([-*•]|\d+[.)])\s/.test(l));
+    return wrapped ? lines.map((l) => l.trim()).join(' ') : par;
+  }).join('\n\n');
+}
 const h2 = (t) => el('h2', { textContent: t });
 const p = (t, cls = '') => el('p', { textContent: t, class: cls });
 
@@ -79,14 +90,14 @@ const pages = {
   license: () => [
     h2('License agreement'),
     p('Please read the following license agreement. You must accept it to continue.', 'muted'),
-    el('div', { class: 'doc', tabIndex: 0, textContent: info.license.text }),
+    el('div', { class: 'doc', tabIndex: 0, textContent: reflow(info.license.text) }),
     checkbox('I accept the terms of the license agreement', state.accepted, (v) => { state.accepted = v; updateFooter(); }),
   ],
 
   info: () => [
     h2('Information'),
     p('Please read the following important information before continuing.', 'muted'),
-    el('div', { class: 'doc', tabIndex: 0, textContent: info.info.text }),
+    el('div', { class: 'doc', tabIndex: 0, textContent: reflow(info.info.text) }),
   ],
 
   dir: () => {

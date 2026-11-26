@@ -42,12 +42,15 @@ command-line compiler. The installers it produces have:
 - [Repository layout](#repository-layout)
 - [Documentation](#documentation)
 - [Limitations](#limitations)
+- [License](#license)
 - [Third-party software](#third-party-software)
 
 ## Quick start
 
-1. Build the tools: run `build.cmd` (see below), or install SetupBuilder with
-   `dist\Output\SetupBuilderSetup.exe`.
+1. Download `SetupBuilderSetup.exe` from the
+   [latest release](https://github.com/TheBlueBurger/win-installer/releases/latest)
+   and install it (no administrator rights needed), or build from source with
+   `build.cmd` (see below).
 2. Start `SetupBuilder.exe` and choose **File > Open**. Pick
    `example\Counter.setup` (classic wizard) or `example\CounterWeb.setup`
    (web UI installer and uninstaller).
@@ -193,6 +196,12 @@ tools/                 Helper scripts
 - Custom web UIs need the Microsoft Edge WebView2 Runtime. It ships with
   Windows 11 and is present on nearly all Windows 10 PCs. Without it, setup
   falls back to the classic UI unless `CustomUIFallback=no`.
+
+## License
+
+SetupBuilder is released under the [MIT License](LICENSE). Installers you
+build with it are yours to license as you wish. They do include the WebView2
+loader notice described below.
 
 ## Third-party software
 
