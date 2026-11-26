@@ -205,10 +205,11 @@ loader notice described below.
 
 ## Third-party software
 
-SetupBuilder, and every installer it produces, statically links the
-**Microsoft Edge WebView2 loader** from the
+SetupBuilder, and every installer it produces with a web UI, statically links
+the **Microsoft Edge WebView2 loader** from the
 [Microsoft.Web.WebView2](https://www.nuget.org/packages/Microsoft.Web.WebView2)
 SDK. The SDK's BSD-style license requires its copyright notice to accompany
 binary redistributions. See
 [dist/THIRD-PARTY-NOTICES.txt](dist/THIRD-PARTY-NOTICES.txt), and include that
-notice with installers you distribute.
+notice with installers you distribute. Installers whose setup and uninstaller
+both use the classic UI do not contain the loader.

@@ -432,8 +432,10 @@ static INT_PTR CALLBACK OptionsPageProc(HWND h, UINT msg, WPARAM wp, LPARAM lp) 
 // ===========================================================================
 static void UpdateWebUiControls() {
     HWND p = g.pages[PAGE_WEBUI];
-    bool inst = !sp::Trim(GetItemText(p, IDC_WEBUI_DIR)).empty();
-    bool uninst = !sp::Trim(GetItemText(p, IDC_UWEBUI_DIR)).empty();
+    bool on = IsChecked(p, IDC_WEBUI_ENABLE);
+    for (int id : {IDC_WEBUI_DIR, IDC_WEBUI_BROWSE, IDC_UWEBUI_DIR, IDC_UWEBUI_BROWSE}) EnableWindow(GetDlgItem(p, id), on);
+    bool inst = on && !sp::Trim(GetItemText(p, IDC_WEBUI_DIR)).empty();
+    bool uninst = on && !sp::Trim(GetItemText(p, IDC_UWEBUI_DIR)).empty();
     for (int id : {IDC_WEBUI_W, IDC_WEBUI_H}) EnableWindow(GetDlgItem(p, id), inst);
     for (int id : {IDC_UWEBUI_W, IDC_UWEBUI_H}) EnableWindow(GetDlgItem(p, id), uninst);
     EnableWindow(GetDlgItem(p, IDC_WEBUI_FALLBACK), inst || uninst);
@@ -461,6 +463,8 @@ static void FillWebUiPage() {
     FillSize(p, L"UninstallCustomUISize", IDC_UWEBUI_W, IDC_UWEBUI_H);
     std::wstring fb = sp::Lower(g.proj.Get(L"CustomUIFallback", L"yes"));
     Check(p, IDC_WEBUI_FALLBACK, fb == L"yes" || fb == L"true" || fb == L"1");
+    std::wstring use = sp::Lower(g.proj.Get(L"UseCustomUI", L"yes"));
+    Check(p, IDC_WEBUI_ENABLE, use == L"yes" || use == L"true" || use == L"1");
     UpdateWebUiControls();
 }
 
@@ -483,6 +487,12 @@ static INT_PTR CALLBACK WebUiPageProc(HWND h, UINT msg, WPARAM wp, LPARAM) {
             StoreSize(h, L"CustomUISize", IDC_WEBUI_W, IDC_WEBUI_H, L"640", L"460");
         } else if (HIWORD(wp) == EN_CHANGE && (id == IDC_UWEBUI_W || id == IDC_UWEBUI_H)) {
             StoreSize(h, L"UninstallCustomUISize", IDC_UWEBUI_W, IDC_UWEBUI_H, L"640", L"460");
+        } else if (id == IDC_WEBUI_ENABLE) {
+            // Folders stay in the project, so turning it back on restores them.
+            if (IsChecked(h, id)) g.proj.setup.erase(sp::Lower(L"UseCustomUI"));
+            else g.proj.Set(L"UseCustomUI", L"no");
+            MarkDirty();
+            UpdateWebUiControls();
         } else if (id == IDC_WEBUI_FALLBACK) {
             g.proj.Set(L"CustomUIFallback", IsChecked(h, id) ? L"yes" : L"no");
             MarkDirty();
@@ -1143,7 +1153,7 @@ static INT_PTR CALLBACK MainProc(HWND h, UINT msg, WPARAM wp, LPARAM lp) {
         case ID_BUILD_TEST: if (!g.building) TestInstaller(); break;
         case ID_BUILD_FOLDER: OpenOutputFolder(); break;
         case ID_HELP_ABOUT:
-            MessageBoxW(h, L"SetupBuilder 2.2.1\n\nBuilds Windows installers with a classic setup wizard, LZMS "
+            MessageBoxW(h, L"SetupBuilder 2.3\n\nBuilds Windows installers with a classic setup wizard, LZMS "
                            L"compression, shortcuts, post-install programs, an uninstaller and an entry in "
                            L"Settings > Apps.\n\nCommand-line compiler: SetupBuilderCmd.exe <project.setup>",
                         L"About SetupBuilder", MB_OK | MB_ICONINFORMATION);

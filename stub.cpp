@@ -18,10 +18,12 @@
 #include <shldisp.h>
 #include <compressapi.h>
 #include <shlwapi.h>
-#include <wrl.h>
 #include <wrl/client.h>
+#ifndef SB_NO_WEBUI  // stub_lite.cpp builds this file without the web UI (no WebView2 code)
+#include <wrl.h>
 #include <WebView2.h>
 #include <dwmapi.h>
+#endif
 #include <algorithm>
 #include <atomic>
 #include <cwchar>
@@ -38,8 +40,10 @@
 #pragma comment(lib, "msimg32.lib")
 #pragma comment(lib, "version.lib")
 #pragma comment(lib, "shlwapi.lib")
+#ifndef SB_NO_WEBUI
 #pragma comment(lib, "dwmapi.lib")
 #pragma comment(lib, "WebView2LoaderStatic.lib")
+#endif
 
 using namespace sp;
 using Microsoft::WRL::ComPtr;
@@ -1815,7 +1819,18 @@ static DWORD WINAPI UninstallThread(LPVOID) {
     return 0;
 }
 
+#ifndef SB_NO_WEBUI
 #include "stub_webui.inl"
+#else
+// Classic-only runtime: SetupBuilder uses it when a setup or uninstaller has no web UI.
+static const wchar_t kWebView2Download[] = L"https://go.microsoft.com/fwlink/p/?LinkId=2124703";
+static struct {
+    bool devTools = false, uninstallMode = false;
+    std::wstring failReason = L"this program was built without web UI support";
+} gw;
+static bool HasWebUi() { return false; }
+static bool RunWebUi(int&) { return false; }
+#endif
 
 // ===========================================================================
 // Uninstaller

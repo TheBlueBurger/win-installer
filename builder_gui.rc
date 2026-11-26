@@ -5,8 +5,10 @@
 1 RT_MANIFEST "builder_gui.manifest"
 1 ICON "builder.ico"
 
-// The installer runtime that SetupBuilder copies and customises.
+// The installer runtimes that SetupBuilder copies and customises:
+// STUB has the web UI (WebView2), STUBLITE only the classic wizard.
 STUB RCDATA "build\\stub.exe"
+STUBLITE RCDATA "build\\stub_lite.exe"
 
 // ---------------------------------------------------------------------------
 IDR_MENU MENU
@@ -157,29 +159,30 @@ IDD_PAGE_WEBUI DIALOGEX 0, 0, 446, 200
 STYLE DS_SETFONT | DS_CONTROL | WS_CHILD
 FONT 9, "Segoe UI", 400, 0, 0x1
 BEGIN
-    LTEXT           "Use your own HTML, CSS and JavaScript instead of the classic UI (shown with Microsoft Edge WebView2). Each folder must contain index.html; leave a folder empty to keep the classic UI.", -1, 10, 7, 425, 18
-    GROUPBOX        "Installer", -1, 10, 29, 425, 50
-    LTEXT           "&Folder:", -1, 20, 44, 50, 9
-    EDITTEXT        IDC_WEBUI_DIR, 75, 42, 290, 13, ES_AUTOHSCROLL
-    PUSHBUTTON      "Browse...", IDC_WEBUI_BROWSE, 370, 41, 55, 15
-    LTEXT           "Window &size:", -1, 20, 62, 50, 9
-    EDITTEXT        IDC_WEBUI_W, 75, 60, 40, 13, ES_NUMBER | ES_AUTOHSCROLL
-    CTEXT           "x", -1, 117, 62, 10, 9
-    EDITTEXT        IDC_WEBUI_H, 129, 60, 40, 13, ES_NUMBER | ES_AUTOHSCROLL
-    LTEXT           "pixels at 100% scaling (default 640 x 460)", -1, 175, 62, 200, 9
-    GROUPBOX        "Uninstaller", -1, 10, 83, 425, 50
-    LTEXT           "F&older:", -1, 20, 98, 50, 9
-    EDITTEXT        IDC_UWEBUI_DIR, 75, 96, 290, 13, ES_AUTOHSCROLL
-    PUSHBUTTON      "Browse...", IDC_UWEBUI_BROWSE, 370, 95, 55, 15
-    LTEXT           "Si&ze:", -1, 20, 116, 50, 9
-    EDITTEXT        IDC_UWEBUI_W, 75, 114, 40, 13, ES_NUMBER | ES_AUTOHSCROLL
-    CTEXT           "x", -1, 117, 116, 10, 9
-    EDITTEXT        IDC_UWEBUI_H, 129, 114, 40, 13, ES_NUMBER | ES_AUTOHSCROLL
-    LTEXT           "pixels (default: same as the installer)", -1, 175, 116, 200, 9
-    CONTROL         "Fall &back to the classic UI when WebView2 is not available", IDC_WEBUI_FALLBACK, "Button", BS_AUTOCHECKBOX | WS_TABSTOP, 10, 140, 420, 10
-    LTEXT           "Otherwise setup says the WebView2 Runtime is required and offers to download it.", -1, 22, 152, 410, 9
-    LTEXT           "Pages can also run commands, expand {app}-style paths and delete leftover data (setup.exec, setup.expand, setup.deletePath).", -1, 10, 167, 425, 9
-    LTEXT           "Test with /WEBDEVTOOLS (F12) or /NATIVEUI. API: WEBUI.md. Examples: example\\webui and example\\uninstallui.", -1, 10, 181, 425, 9
+    CONTROL         "&Use a web UI (your own HTML, CSS and JavaScript, shown with Microsoft Edge WebView2)", IDC_WEBUI_ENABLE, "Button", BS_AUTOCHECKBOX | WS_TABSTOP, 10, 6, 425, 10
+    LTEXT           "Each folder must contain index.html. When this is off, or a folder is empty, that program uses the classic UI and is built without WebView2, which makes it smaller.", -1, 22, 18, 413, 18
+    GROUPBOX        "Installer", -1, 10, 39, 425, 50
+    LTEXT           "&Folder:", -1, 20, 54, 50, 9
+    EDITTEXT        IDC_WEBUI_DIR, 75, 52, 290, 13, ES_AUTOHSCROLL
+    PUSHBUTTON      "Browse...", IDC_WEBUI_BROWSE, 370, 51, 55, 15
+    LTEXT           "Window &size:", -1, 20, 72, 50, 9
+    EDITTEXT        IDC_WEBUI_W, 75, 70, 40, 13, ES_NUMBER | ES_AUTOHSCROLL
+    CTEXT           "x", -1, 117, 72, 10, 9
+    EDITTEXT        IDC_WEBUI_H, 129, 70, 40, 13, ES_NUMBER | ES_AUTOHSCROLL
+    LTEXT           "pixels at 100% scaling (default 640 x 460)", -1, 175, 72, 200, 9
+    GROUPBOX        "Uninstaller", -1, 10, 92, 425, 50
+    LTEXT           "F&older:", -1, 20, 107, 50, 9
+    EDITTEXT        IDC_UWEBUI_DIR, 75, 105, 290, 13, ES_AUTOHSCROLL
+    PUSHBUTTON      "Browse...", IDC_UWEBUI_BROWSE, 370, 104, 55, 15
+    LTEXT           "Si&ze:", -1, 20, 125, 50, 9
+    EDITTEXT        IDC_UWEBUI_W, 75, 123, 40, 13, ES_NUMBER | ES_AUTOHSCROLL
+    CTEXT           "x", -1, 117, 125, 10, 9
+    EDITTEXT        IDC_UWEBUI_H, 129, 123, 40, 13, ES_NUMBER | ES_AUTOHSCROLL
+    LTEXT           "pixels (default: same as the installer)", -1, 175, 125, 200, 9
+    CONTROL         "Fall &back to the classic UI when WebView2 is not available", IDC_WEBUI_FALLBACK, "Button", BS_AUTOCHECKBOX | WS_TABSTOP, 10, 147, 420, 10
+    LTEXT           "Otherwise setup says the WebView2 Runtime is required and offers to download it.", -1, 22, 158, 410, 9
+    LTEXT           "Pages can also run commands, expand {app}-style paths and delete leftover data (setup.exec, setup.expand, setup.deletePath).", -1, 10, 172, 425, 9
+    LTEXT           "Test with /WEBDEVTOOLS (F12) or /NATIVEUI. API: WEBUI.md. Examples: example\\webui and example\\uninstallui.", -1, 10, 185, 425, 9
 END
 
 // ---------------------------------------------------------------------------

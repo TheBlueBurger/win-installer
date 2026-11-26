@@ -2,8 +2,10 @@
 
 1 ICON "builder.ico"
 
-// The installer runtime that SetupBuilder copies and customises.
+// The installer runtimes that SetupBuilder copies and customises:
+// STUB has the web UI (WebView2), STUBLITE only the classic wizard.
 STUB RCDATA "build\\stub.exe"
+STUBLITE RCDATA "build\\stub_lite.exe"
 
 VS_VERSION_INFO VERSIONINFO
  FILEVERSION 1,0,0,0

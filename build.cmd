@@ -22,9 +22,10 @@ if not exist "%WV2%\include\WebView2.h" (
 
 if not exist builder.ico powershell -NoProfile -ExecutionPolicy Bypass -File tools\make-icon.ps1 || exit /b 1
 
-echo [1/7] Building installer runtime (stub.exe)
+echo [1/7] Building installer runtimes (stub.exe with web UI, stub_lite.exe classic only)
 rc /nologo /fo build\stub.res stub.rc || exit /b 1
 cl %CFLAGS% /I"%WV2%\include" stub.cpp build\stub.res /Fe:build\stub.exe /link /SUBSYSTEM:WINDOWS /MANIFEST:NO /LIBPATH:"%WV2%\x64" || exit /b 1
+cl %CFLAGS% stub_lite.cpp build\stub.res /Fe:build\stub_lite.exe /link /SUBSYSTEM:WINDOWS /MANIFEST:NO || exit /b 1
 
 echo [2/7] Building SetupBuilderCmd.exe (command line)
 rc /nologo /fo build\builder_cli.res builder_cli.rc || exit /b 1

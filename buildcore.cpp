@@ -23,7 +23,7 @@ const wchar_t* const kSetupKeys[] = {
     L"AppId", L"AppName", L"AppVersion", L"AppPublisher", L"AppCopyright", L"AppURL", L"DefaultDirName",
     L"PrivilegesRequired", L"OutputFile", L"LicenseFile", L"InfoBeforeFile", L"SetupIcon", L"WizardColor",
     L"Compression", L"DiskSliceSize", L"Uninstaller", L"CreateUninstallRegKey", L"AllowChangeDir",
-    L"CustomUI", L"CustomUIFallback", L"CustomUISize", L"UninstallCustomUI", L"UninstallCustomUISize"};
+    L"UseCustomUI", L"CustomUI", L"CustomUIFallback", L"CustomUISize", L"UninstallCustomUI", L"UninstallCustomUISize"};
 const size_t kSetupKeyCount = sizeof(kSetupKeys) / sizeof(kSetupKeys[0]);
 
 // ===========================================================================
@@ -972,8 +972,10 @@ static void WriteResources(const std::wstring& exe, const std::vector<NewRes>& a
     }
 }
 
-static void WriteStub(const std::wstring& path) {
-    HRSRC r = FindResourceW(nullptr, L"STUB", RT_RCDATA);
+// webUi: the runtime with the WebView2 web UI (STUB); otherwise the smaller
+// classic-only runtime (STUBLITE), which contains no WebView2 code.
+static void WriteStub(const std::wstring& path, bool webUi) {
+    HRSRC r = FindResourceW(nullptr, webUi ? L"STUB" : L"STUBLITE", RT_RCDATA);
     if (!r) Fail(L"The installer runtime is missing from this program");
     const BYTE* stub = (const BYTE*)LockResource(LoadResource(nullptr, r));
     Handle h(CreateFileW(path.c_str(), GENERIC_WRITE, 0, nullptr, CREATE_ALWAYS, 0, nullptr));
@@ -1048,7 +1050,7 @@ BuildResult Build(const Project& p, const std::wstring& outputOverride, const Bu
             Fail(L"%s: CustomUISize must look like 720x480 (320x240 to 3840x2160)", at(L"CustomUISize").c_str());
         cfg.values[L"CustomUISize"] = std::to_wstring(uw) + L"x" + std::to_wstring(uh);
     }
-    for (auto* key : {L"Uninstaller", L"CreateUninstallRegKey", L"AllowChangeDir", L"CustomUIFallback"}) {
+    for (auto* key : {L"Uninstaller", L"CreateUninstallRegKey", L"AllowChangeDir", L"UseCustomUI", L"CustomUIFallback"}) {
         std::wstring v = Lower(p.Get(key, L"yes"));
         if (v != L"yes" && v != L"no" && v != L"true" && v != L"false" && v != L"1" && v != L"0")
             Fail(L"%s: %s must be yes or no", at(key).c_str(), key);
@@ -1174,9 +1176,14 @@ BuildResult Build(const Project& p, const std::wstring& outputOverride, const Bu
             (cfg.GetBool(L"CustomUIFallback", true) ? L" (falls back to the classic UI)" : L" (WebView2 required, no fallback)"));
         return resData;
     };
-    if (!p.Get(L"CustomUI").empty()) res.push_back({RT_RCDATA, kResWebUi, packWebUi(L"CustomUI", L"Installer")});
+    std::wstring useWeb = Lower(p.Get(L"UseCustomUI", L"yes"));
+    bool webEnabled = useWeb == L"yes" || useWeb == L"true" || useWeb == L"1";
+    if (!webEnabled && (!p.Get(L"CustomUI").empty() || !p.Get(L"UninstallCustomUI").empty()))
+        log(L"Web UI is turned off (UseCustomUI=no): CustomUI and UninstallCustomUI are ignored");
+    bool installerWeb = webEnabled && !p.Get(L"CustomUI").empty();
+    if (installerWeb) res.push_back({RT_RCDATA, kResWebUi, packWebUi(L"CustomUI", L"Installer")});
     std::vector<BYTE> uninstallUi;
-    if (!p.Get(L"UninstallCustomUI").empty()) {
+    if (webEnabled && !p.Get(L"UninstallCustomUI").empty()) {
         if (!cfg.GetBool(L"Uninstaller", true)) log(L"Note: UninstallCustomUI is ignored because Uninstaller=no");
         else uninstallUi = packWebUi(L"UninstallCustomUI", L"Uninstaller");
     }
@@ -1210,7 +1217,8 @@ BuildResult Build(const Project& p, const std::wstring& outputOverride, const Bu
     if (cfg.GetBool(L"Uninstaller", true)) {
         log(L"Creating uninstaller");
         TempFile un{output + L".uninst.tmp"};
-        WriteStub(un.path);
+        WriteStub(un.path, !uninstallUi.empty());
+        if (uninstallUi.empty()) log(L"Uninstaller runtime: classic UI only (no WebView2)");
         Config unCfg = cfg;
         unCfg.values[L"Mode"] = L"uninstall";
         std::wstring unSize = p.Get(L"UninstallCustomUISize");
@@ -1237,7 +1245,8 @@ BuildResult Build(const Project& p, const std::wstring& outputOverride, const Bu
 
     // ---- Installer executable + appended payload ---------------------------
     TempFile tmp{output + L".tmp"};
-    WriteStub(tmp.path);
+    WriteStub(tmp.path, installerWeb);
+    if (!installerWeb) log(L"Installer runtime: classic UI only (no WebView2)");
     WriteResources(tmp.path, res);
 
     // Remove slice files left over from an earlier build of this installer.

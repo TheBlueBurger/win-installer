@@ -4,7 +4,7 @@
 
 ```
 SetupBuilder.exe / SetupBuilderCmd.exe        buildcore.cpp (shared)
-  └─ embedded resource STUB  ──copy──►  YourSetup.exe = stub + resources + payload
+  └─ embedded resource STUB or STUBLITE  ──copy──►  YourSetup.exe = stub + resources + payload
                                           ├─ CONFIG     setup configuration
                                           ├─ LICENSE    / INFO   (optional)
                                           ├─ WEBUI      custom installer UI (optional)
@@ -17,6 +17,13 @@ SetupBuilder.exe / SetupBuilderCmd.exe        buildcore.cpp (shared)
 uninstaller or the silent installer, depending on its embedded `CONFIG`
 resource and its command line. The builder never compiles anything. It copies
 the stub and customises it with `UpdateResource`.
+
+The stub is built twice. `STUB` includes the web UI host and the static
+WebView2 loader. `STUBLITE` (`stub_lite.cpp`, which compiles `stub.cpp` with
+`SB_NO_WEBUI`) has only the classic UI, so it contains no WebView2 code and is
+about 160 KB smaller. The builder picks one for the installer and one for the
+uninstaller: `STUB` only for the ones that get a web UI folder (and
+`UseCustomUI` is not `no`).
 
 ## Build pipeline (`buildcore.cpp`)
 
@@ -173,6 +180,7 @@ stages:
 |---|---|
 | `common.h` | Payload/footer/chunk structures, resource names, `Config` (de)serialisation, string and CRC-32 helpers |
 | `stub.cpp` | Runtime: argument parsing, classic wizard, extraction, shortcuts, registry, uninstall, silent mode |
+| `stub_lite.cpp` | Builds `stub.cpp` without the web UI (classic-only runtime) |
 | `stub_webui.inl` | WebView2 host, JSON bridge, `window.setup` commands (`exec`, `deletePath`, …) |
 | `buildcore.cpp` | Project model, parser/serializer, validation, tar writer, parallel compression, data slicing, resources, icons, version info |
 | `builder_cli.cpp` | Command-line front end |
