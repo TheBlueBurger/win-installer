@@ -1755,6 +1755,9 @@ static int RunSilent() {
 // progress through the Notify* functions when a window is attached.
 // ===========================================================================
 static std::vector<std::wstring> g_uninstFailed;
+// NSIS-style in-place uninstall (`uninstall.exe _?=<dir>`): the caller waits for
+// this process and deletes uninstall.exe itself afterwards.
+static bool g_inPlaceUninstall = false;
 
 static int DoUninstall() {
     Log(L"Uninstalling from: " + g.installDir);
@@ -1780,6 +1783,7 @@ static int DoUninstall() {
     for (size_t i = 0; i < files.size(); ++i) {
         const std::wstring& path = files[i];
         NotifyText(WM_APP_FILE, path);
+        if (g_inPlaceUninstall && IEquals(path, g.exePath)) continue;  // running copy; the caller deletes it
         if (Exists(path)) {
             SetFileAttributesW(path.c_str(), FILE_ATTRIBUTE_NORMAL);
             bool ok = false;
@@ -1816,11 +1820,15 @@ static DWORD WINAPI UninstallThread(LPVOID) {
 // ===========================================================================
 struct Args {
     bool silent = false, noRun = false, help = false, nativeUi = false, webDevTools = false, confirmed = false;
-    std::wstring dir, log, uninstallDir;
+    std::wstring dir, log, uninstallDir, inPlaceDir;
     DWORD waitPid = 0;
 };
 
-static int RunUninstaller(const Args& a) {
+static int RunUninstaller(Args a) {
+    if (!a.inPlaceDir.empty()) {  // NSIS-style: uninstall synchronously in place, no temp copy
+        g_inPlaceUninstall = true;
+        a.uninstallDir = a.inPlaceDir;
+    }
     std::wstring title = g.appName + L" Uninstall";
     auto box = [&](const std::wstring& m, UINT flags) { return g.silent ? IDOK : MessageBoxW(nullptr, m.c_str(), title.c_str(), flags); };
     auto confirmText = L"Are you sure you want to completely remove " + g.appName + L" and all of its components?";
@@ -1890,6 +1898,8 @@ static int RunUninstaller(const Args& a) {
             }
         }
     }
+    // In-place runs skipped stage 1, which normally asks for confirmation.
+    if (rc == -1 && g_inPlaceUninstall && !webPossible && box(confirmText, MB_YESNO | MB_ICONQUESTION) == IDNO) rc = 2;
     if (rc == -1) {  // classic uninstaller: remove now, then report with a message box
         rc = DoUninstall() == RESULT_OK ? 0 : 1;
         if (rc == 0) {
@@ -1900,6 +1910,9 @@ static int RunUninstaller(const Args& a) {
             box(m, MB_OK | MB_ICONWARNING);
         }
     }
+
+    // NSIS exit codes: 0 removed, 1 cancelled, 2 failed. The caller deletes this exe.
+    if (g_inPlaceUninstall) return rc == 0 ? 0 : rc == 2 ? 1 : 2;
 
     // Delete this temporary copy shortly after it exits (scheduled last, after
     // any message box, so the copy is no longer running when "del" executes).
@@ -1935,6 +1948,7 @@ static Args ParseArgs() {
         else if (IEquals(s, L"/NATIVEUI")) a.nativeUi = true;
         else if (IEquals(s, L"/WEBDEVTOOLS")) a.webDevTools = true;
         else if (IEquals(s, L"/CONFIRMED")) a.confirmed = true;
+        else if (IEquals(s, L"/P")) a.silent = true;  // NSIS "passive" (no prompts)
         else if (IEquals(s, L"/?") || IEquals(s, L"/HELP") || IEquals(s, L"-h") || IEquals(s, L"--help")) a.help = true;
         else if (value(L"/DIR=", a.dir) || value(L"/D=", a.dir)) {}
         else if (value(L"/LOG=", a.log)) {}
@@ -1942,6 +1956,15 @@ static Args ParseArgs() {
         else if (value(L"/WAITPID=", pid)) a.waitPid = wcstoul(pid.c_str(), nullptr, 10);
     }
     LocalFree(argv);
+    // NSIS convention: `_?=<dir>` is last, unquoted, and may contain spaces.
+    std::wstring raw = GetCommandLineW();
+    size_t at = raw.find(L" _?=");
+    if (at != std::wstring::npos) {
+        a.inPlaceDir = Trim(raw.substr(at + 4));
+        if (a.inPlaceDir.size() > 1 && a.inPlaceDir.front() == L'"' && a.inPlaceDir.back() == L'"')
+            a.inPlaceDir = a.inPlaceDir.substr(1, a.inPlaceDir.size() - 2);
+        while (a.inPlaceDir.size() > 3 && a.inPlaceDir.back() == L'\\') a.inPlaceDir.pop_back();
+    }
     return a;
 }
 
@@ -2014,7 +2037,8 @@ int WINAPI wWinMain(HINSTANCE inst, HINSTANCE, PWSTR, int show) {
         payload.file = INVALID_HANDLE_VALUE;
         g.installDir = a.dir;
         if (g.installDir.empty() && RegisterInAppsList()) {  // upgrade: reuse the previous install folder
-            std::wstring prev = ReadRegString(UninstallRoot(), UninstallSubkey(), L"InstallLocation");
+            std::wstring prev = Trim(ReadRegString(UninstallRoot(), UninstallSubkey(), L"InstallLocation"));
+            if (prev.size() >= 2 && prev.front() == L'"' && prev.back() == L'"') prev = prev.substr(1, prev.size() - 2);  // NSIS quotes it
             if (!prev.empty() && IsDir(prev)) {
                 g.installDir = prev;
                 Log(L"Previous installation found: " + prev);
