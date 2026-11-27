@@ -16,6 +16,9 @@ struct FileEntry {
     std::wstring source;
     std::wstring destDir = L"{app}";
     bool recurse = false;
+    std::wstring flags;  // other flags: onlyifdoesntexist, uninsneveruninstall
+    std::wstring check;
+    std::wstring components;
     int line = 0;
 };
 
@@ -26,6 +29,9 @@ struct Project {
     std::vector<FileEntry> files;
     std::vector<sp::ShortcutEntry> shortcuts;
     std::vector<sp::RunEntry> run, uninstallRun;
+    std::vector<sp::RegistryEntry> registry;
+    std::vector<sp::AssocEntry> assocs;
+    std::vector<sp::ComponentEntry> components;
 
     std::wstring Dir() const;
     std::wstring Get(const std::wstring& key, const std::wstring& def = L"") const;
@@ -44,6 +50,9 @@ void SaveProject(Project& p, const std::wstring& path);          // rebases rela
 std::wstring ResolvePath(const Project& p, const std::wstring& path);  // relative -> absolute
 std::wstring MakeRelative(const Project& p, const std::wstring& absPath);
 std::wstring DefaultDirName(const Project& p);
+// "user", "global", "preferuser" or "preferglobal" (from InstallScope, or the
+// older PrivilegesRequired=lowest|admin). Empty if the value is invalid.
+std::wstring InstallScope(const Project& p);
 std::wstring OutputPath(const Project& p);
 
 // "{app}\..." paths of every file the project would install (best effort).

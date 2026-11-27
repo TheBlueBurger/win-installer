@@ -33,18 +33,22 @@ Errors are reported with their line number, for example
 | `AppCopyright` | | Copyright (version info) |
 | `AppURL` | | Support link shown in Settings > Apps |
 | `AppId` | `AppName` | Name of the Settings > Apps registry key. **Keep it identical across versions** so upgrades replace the existing entry and reuse the previous install folder. Must not contain `\` or `/` |
-| `DefaultDirName` | `{userpf}\<AppName>`, or `{pf}\<AppName>` for admin installs | Suggested install folder ([constants](#constants) allowed) |
-| `PrivilegesRequired` | `lowest` | `lowest`: per-user install, no UAC prompt. `admin`: requires elevation; shortcuts and the Settings > Apps entry go to all users (HKLM) |
+| `DefaultDirName` | `{userpf}\<AppName>` (user), `{pf}\<AppName>` (global), `{autopf}\<AppName>` (prefer…) | Suggested install folder ([constants](#constants) allowed) |
+| `InstallScope` | `user` | Who the app is installed for. See [Install scope](#install-scope) |
+| `PrivilegesRequired` | | Older form of `InstallScope`: `lowest` = `user`, `admin` = `global`. Used only when `InstallScope` is not set |
+| `MinVersion` | | Lowest Windows version, such as `10.0.19041` (Windows 10 2004) or `10.0.22000` (Windows 11). On older versions setup says so and exits with code 1 |
+| `AddToPath` | | Folders to add to `PATH`, separated by `;`, such as `{app}\bin`. Goes into the user's `PATH`, or the system `PATH` for all-users installs. Removed again on uninstall |
 | `OutputFile` | `Output\<AppName>Setup.exe` | Where the installer is written |
 | `LicenseFile` | | `.txt` (UTF-8/UTF-16/ANSI) or `.rtf` shown on a License Agreement page the user must accept |
 | `InfoBeforeFile` | | `.txt` or `.rtf` shown on an Information page |
 | `SetupIcon` | Windows "software installer" icon | `.ico` file for the installer, the uninstaller and the wizard |
 | `WizardColor` | `#005AB4` | Color of the wizard's side panel, as `#RRGGBB`. Also passed to web UIs |
 | `Compression` | `lzms` | `lzms` (best), `xpress_huff`, `xpress` (fastest), `mszip`, `none`. Chunks that do not shrink are stored |
+| `HardLinks` | `no` | Files with identical content are always packed once. With `yes`, the installer also installs the copies as NTFS hard links to one file, so they take disk space once. Copies are made instead for files under 64 KB, files with `onlyifdoesntexist` or `uninsneveruninstall`, files that programs often write to (`.ini`, `.json`, `.xml`, `.txt`, `.sav` and similar), files in different root folders, and when a link is not possible (for example a different drive). Updates replace a linked file without changing the other links |
 | `DiskSliceSize` | empty: automatic | Size in MB (1-4095) of external data files. When empty, data stays in the `.exe` unless that would exceed Windows' 4 GiB executable limit; it is then split into 2 GiB slices |
 | `AllowChangeDir` | `yes` | Show the install location page |
 | `Uninstaller` | `yes` | Create `uninstall.exe` and `uninstall.dat` in the install folder |
-| `CreateUninstallRegKey` | `yes` | Register in Settings > Apps (needs `Uninstaller=yes`). This is the only registry write setup makes |
+| `CreateUninstallRegKey` | `yes` | Register in Settings > Apps (needs `Uninstaller=yes`) |
 | `UseCustomUI` | `yes` | `no` turns the web UI off: `CustomUI` and `UninstallCustomUI` are ignored, and both programs are built with the classic UI only, without WebView2 |
 | `CustomUI` | | Folder containing `index.html`: a custom installer UI ([WEBUI.md](../WEBUI.md)) |
 | `CustomUISize` | `640x460` | Web UI window size (client area at 100% scaling) |
@@ -54,16 +58,102 @@ Errors are reported with their line number, for example
 
 Boolean values accept `yes`/`no`, `true`/`false` or `1`/`0`.
 
+### Install scope
+
+| `InstallScope` | Behaviour |
+|---|---|
+| `user` | For the current user only: no UAC prompt. Settings > Apps entry, shortcuts, registry (`HKA`) and `PATH` are the user's |
+| `global` | For all users: always asks for administrator rights. Entries go to HKLM, shortcuts to the all-users Start menu |
+| `preferuser` | Asks "Who should … be installed for?", with **Only for me** preselected. Choosing all users asks for administrator rights |
+| `preferglobal` | The same question with **For all users** preselected. A silent install tries all users first, and falls back to the current user if the UAC prompt is declined |
+
+With `preferuser` and `preferglobal`:
+
+- Setup doesn't ask if the app is already installed. It updates the existing
+  installation in its current scope.
+- Silent installs use the preselected choice. Override it with `/ALLUSERS` or
+  `/CURRENTUSER`.
+- `{autopf}` and `{autoappdata}` follow the choice. `DefaultDirName` defaults
+  to `{autopf}\<AppName>`.
+- When all users is chosen, setup restarts itself with administrator rights,
+  then waits for that copy and returns its exit code.
+
+The uninstaller asks for administrator rights only when it removes an
+all-users installation.
+
+## `[Components]`
+
+Optional or required parts that the user picks on a **Select Components**
+page, such as language packs or extra features:
+
+```ini
+[Components]
+Name: "main"; Description: "Program files"; Flags: fixed
+Name: "lang-de"; Description: "German language pack"
+Name: "lang-fr"; Description: "French language pack"; Flags: unchecked
+Name: "tools"; Description: "Command-line tools"; Flags: unchecked
+
+[Files]
+Source: "app\*"; DestDir: "{app}"; Flags: recursesubdirs
+Source: "lang\de\*"; DestDir: "{app}\lang\de"; Components: lang-de
+Source: "lang\fr\*"; DestDir: "{app}\lang\fr"; Components: lang-fr
+Source: "tools\*"; DestDir: "{app}\tools"; Components: tools
+```
+
+| Parameter | Description |
+|---|---|
+| `Name` | **Required.** Identifier: letters, digits, `_ - .`. Used in `Components:`, `/COMPONENTS=` and `component()` |
+| `Description` | Text on the Select Components page |
+| `Flags` | `fixed`: always installed, shown as "(required)". `unchecked`: not selected by default |
+
+How components work:
+
+- **Tying entries to components.** `[Files]`, `[Shortcuts]`, `[Run]`,
+  `[UninstallRun]`, `[Registry]` and `[Associations]` entries take
+  `Components: "a b"`. The entry is included when **any** of the listed
+  components is selected. Entries without `Components` are always included.
+- **Sizes.** The page shows each component's size. The disk space shown
+  counts only the selected components.
+- **Updates remember the choice.** The selection is saved in
+  `uninstall.dat`. When setup runs over an existing installation, the
+  previously installed components start out selected and the others start
+  out cleared. Components that are new in this version start at their
+  default.
+- **Deselecting removes.** A component that is cleared during an update is
+  removed: its files (also those outside `{app}`), shortcuts, registry
+  entries (`unins…` flags) and associations.
+- **Silent installs** use the remembered or default selection.
+  `/COMPONENTS="lang-de,tools"` installs exactly those components plus the
+  `fixed` ones. An unknown name fails a silent install with exit code 1.
+- **`[UninstallRun]`** entries with `Components` run only if that component
+  is installed.
+
 ## `[Files]`
 
 | Parameter | Description |
 |---|---|
 | `Source` | **Required.** A file, or a wildcard in the file-name part (`bin\*.dll`, `assets\*`). A folder must be written as `folder\*` |
-| `DestDir` | Default `{app}`. Must be `{app}` or a folder inside it (`{app}\data`) |
-| `Flags` | `recursesubdirs`: also include matching files in subfolders, preserving the folder structure |
+| `DestDir` | Default `{app}`. A folder inside `{app}`, or one starting with `{appdata}`, `{localappdata}`, `{commonappdata}`, `{autoappdata}`, `{userdocs}`, `{pf}`, `{pf32}`, `{userpf}`, `{autopf}` or `{tmp}` |
+| `Flags` | See below |
+| `Components` | Install only with these [components](#components) |
+| `Check` | Install the file only if this [condition](#conditions-check) is true |
+
+| Flag | Meaning |
+|---|---|
+| `recursesubdirs` | Also include matching files in subfolders, preserving the folder structure |
+| `onlyifdoesntexist` | Don't replace an existing file. Use this for settings files the user may have changed |
+| `uninsneveruninstall` | Leave the file in place on uninstall, for example user data outside `{app}` |
 
 If two entries install to the same destination, the later one wins. Files
 keep their modification times. Empty folders are not created.
+
+Files outside `{app}` are removed on uninstall like the others, unless they
+are flagged `uninsneveruninstall`. Folders that setup created for them are
+removed once they are empty. Updates never delete them as obsolete.
+
+`{tmp}` is a private temporary folder that is deleted when setup exits. Use it
+for prerequisite installers that a `[Run]` entry starts
+(see [Prerequisites](#prerequisites)).
 
 ## `[Shortcuts]`
 
@@ -77,6 +167,8 @@ keep their modification times. Empty folders are not created.
 | `IconFilename` | Icon file. Default: the target's icon |
 | `Description` | Checkbox text for optional shortcuts (default: "Create a desktop shortcut" and similar) |
 | `Flags` | `optional`: shown as a checkbox on the Additional Tasks page. `unchecked`: that checkbox starts unchecked (requires `optional`) |
+| `Components` | Create it only with these [components](#components) |
+| `Check` | Create the shortcut only if this [condition](#conditions-check) is true |
 
 Shortcuts are listed in `uninstall.dat` and removed on uninstall.
 
@@ -89,6 +181,8 @@ Shortcuts are listed in `uninstall.dat` and removed on uninstall.
 | `WorkingDir` | Default: the program's folder |
 | `Description` | Status text while it runs, or the checkbox text for `postinstall` entries |
 | `Flags` | See below |
+| `Components` | Run it only with these [components](#components) |
+| `Check` | Run the entry only if this [condition](#conditions-check) is true. For `postinstall` entries it also decides whether the checkbox is shown |
 
 Without `postinstall`, an entry runs **during installation** after the files,
 shortcuts and uninstaller are in place, and setup waits for it to finish.
@@ -112,30 +206,130 @@ runs when the user clicks Finish.
 
 ## `[UninstallRun]`
 
-Same parameters as `[Run]`, with flags `nowait` and `hidewindow`. These
-entries run **before** files are removed, for example to stop a service or
-close the app:
+Same parameters as `[Run]` (including `Check`), with flags `nowait` and
+`hidewindow`. These entries run **before** files are removed, for example to
+stop a service or close the app:
 
 ```ini
 [UninstallRun]
 Filename: "{sys}\taskkill.exe"; Parameters: "/im MyApp.exe /f"; Flags: hidewindow
 ```
 
+## `[Registry]`
+
+```ini
+[Registry]
+Root: HKA; Subkey: "Software\My Company\My App"; Flags: uninsdeletekey
+Root: HKA; Subkey: "Software\My Company\My App"; ValueType: string; ValueName: "InstallDir"; ValueData: "{app}"
+Root: HKCU; Subkey: "Software\My Company\My App"; ValueType: dword; ValueName: "Theme"; ValueData: "1"; Flags: createvalueifdoesntexist
+```
+
+| Parameter | Description |
+|---|---|
+| `Root` | **Required.** `HKCU`, `HKLM` (needs an all-users install) or `HKA`: HKLM for all-users installs, HKCU otherwise |
+| `Subkey` | **Required.** The key, created if missing ([constants](#constants) allowed) |
+| `ValueType` | `string`, `expandsz`, `multisz` (separate strings with `{break}`), `dword`, `qword` (decimal or `0x` hex) or `none` (only create the key). Default: `string`, or `none` without a name or data |
+| `ValueName` | Value name. Empty = the key's default value |
+| `ValueData` | The data ([constants](#constants) allowed) |
+| `Flags` | `uninsdeletekey`: delete the whole key on uninstall. `uninsdeletekeyifempty`: delete it if it is empty then. `uninsdeletevalue`: delete the value. `createvalueifdoesntexist`: don't replace an existing value |
+| `Components` | Write it only with these [components](#components) |
+| `Check` | Write it only if this [condition](#conditions-check) is true |
+
+Registry entries are written after the files, once the installation can no
+longer be rolled back. Without an `unins…` flag, they stay after uninstall.
+Updates write them again.
+
+## `[Associations]`
+
+File types and URL protocols that open with the app:
+
+```ini
+[Associations]
+Extension: ".mydoc"; Description: "My App document"; Target: "{app}\MyApp.exe"
+Protocol: "myapp"; Description: "My App link"; Target: "{app}\MyApp.exe"; Parameters: "--open ""%1"""
+```
+
+| Parameter | Description |
+|---|---|
+| `Extension` or `Protocol` | **One is required.** A file extension (`.mydoc`), or a URL scheme (`myapp` for `myapp://…` links) |
+| `Target` | **Required.** The program that opens it |
+| `Parameters` | Default `"%1"` (the file or the link) |
+| `Description` | Shown in Explorer and the "Open with" list. Default: "\<AppName\> file", or the AppName for protocols |
+| `ProgId` | Extensions only. Default `<AppId>.<ext>`, such as `MyApp.mydoc` |
+| `IconFilename` | Icon, as `file,index`. Default: the target's first icon |
+| `Components` | Register it only with these [components](#components) |
+| `Check` | Register it only if this [condition](#conditions-check) is true |
+
+Associations go under `Software\Classes` in HKCU, or in HKLM for all-users
+installs. Details:
+
+- **Extensions:** the app is listed in "Open with" for that extension. It
+  becomes the default program only if the extension has none yet. Windows
+  then lets the user choose; apps cannot take over a type that already has a
+  default.
+- **Protocols:** registered directly.
+- **Uninstall:** removes them, unless another program has replaced the
+  registration in the meantime.
+
+## Prerequisites
+
+A prerequisite installer (VC++ runtime, .NET, …) goes to `{tmp}`, and a
+`[Run]` entry starts it when it is needed:
+
+```ini
+[Files]
+Source: "redist\vc_redist.x64.exe"; DestDir: "{tmp}"; Check: "not regdwordatleast(HKLM\SOFTWARE\Microsoft\VisualStudio\14.0\VC\Runtimes\x64, Installed, 1)"
+
+[Run]
+Filename: "{tmp}\vc_redist.x64.exe"; Parameters: "/install /quiet /norestart"; Description: "Installing the Visual C++ runtime..."; Check: "not regdwordatleast(HKLM\SOFTWARE\Microsoft\VisualStudio\14.0\VC\Runtimes\x64, Installed, 1)"
+```
+
+The `[Files]` Check keeps the installer from being unpacked when the runtime
+is already there. `{tmp}` is deleted when setup exits. Prerequisites that
+install for all users show their own UAC prompt in a per-user setup.
+
+## Conditions (`Check`)
+
+`Check:` takes an expression combining these functions with `and`, `or`,
+`not` and parentheses. Arguments may be quoted, and paths may use
+[constants](#constants). SetupBuilder checks the syntax when building.
+
+| Function | True when |
+|---|---|
+| `fileexists(path)` | The file exists |
+| `direxists(path)` | The folder exists |
+| `regkeyexists(key)` | The registry key exists. Keys start with `HKLM\`, `HKCU\` or `HKCR\`; `HKLM32\` and `HKCU32\` read the 32-bit view |
+| `regvalueexists(key, name)` | The value exists |
+| `regdwordatleast(key, name, number)` | The value is a DWORD of at least that number |
+| `fileversionatleast(path, version)` | The file's version is at least that (`14.40.33810`) |
+| `minversion(version)` | Windows is at least that version (`10.0.22000` = Windows 11) |
+| `isadmin` | Setup runs with administrator rights |
+| `allusers`, `currentuser` | Installing for all users / only the current user |
+| `silent` | Silent install (`/S`) |
+| `component(name)` | That [component](#components) is selected |
+
+```ini
+Check: "minversion(10.0.22000) and not fileexists({sys}\foo.dll)"
+```
+
 ## Constants
 
-Available in `DefaultDirName`, `[Shortcuts]`, `[Run]`, `[UninstallRun]` and
-the web UI's `setup.expand` / `setup.exec`:
+Available in `DefaultDirName`, `[Shortcuts]`, `[Run]`, `[UninstallRun]`,
+`[Registry]`, `[Associations]`, `AddToPath`, `Check` and the web UI's
+`setup.expand` / `setup.exec`:
 
 | Constant | Value |
 |---|---|
 | `{app}` | The install folder |
 | `{src}` | Folder containing the installer |
-| `{tmp}` | The user's temporary folder |
+| `{tmp}` | A private temporary folder, deleted when setup exits |
 | `{win}`, `{sys}` | `C:\Windows`, `C:\Windows\System32` |
 | `{pf}`, `{pf32}` | `C:\Program Files`, `C:\Program Files (x86)` |
 | `{userpf}` | `%LOCALAPPDATA%\Programs` (per-user programs) |
+| `{autopf}` | `{pf}` for all-users installs, `{userpf}` otherwise |
 | `{localappdata}`, `{appdata}` | `%LOCALAPPDATA%`, `%APPDATA%` |
 | `{commonappdata}` | `C:\ProgramData` |
+| `{autoappdata}` | `{commonappdata}` for all-users installs, `{appdata}` otherwise |
 | `{desktop}`, `{commondesktop}` | User / public desktop |
 | `{programs}`, `{commonprograms}` | User / all-users Start Menu programs |
 | `{startup}`, `{commonstartup}` | User / all-users Startup folder |

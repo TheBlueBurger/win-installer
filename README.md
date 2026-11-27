@@ -24,10 +24,21 @@ command-line compiler. The installers it produces have:
   before uninstalling.
 - **An uninstaller** (`uninstall.exe`) and an entry in **Settings > Apps**.
   It reuses the previous install folder on upgrades.
-- **Silent installs** (`/S /DIR= /LOG= /NORUN`) with meaningful exit codes.
-- **Rollback** if installation fails or is cancelled, and Retry/Cancel when a
-  file is in use.
-- **Per-user** (no UAC) or **all-users** (elevated) installs.
+- **Silent installs** (`/S /DIR= /LOG= /NORUN`) with meaningful exit codes,
+  and support for apps that update themselves (`/UPDATE`, `/WAITPID`).
+- **Rollback** if installation fails or is cancelled, including files an
+  update replaced, and Retry/Cancel when a file is in use.
+- **Per-user** (no UAC) or **all-users** (elevated) installs, or let the user
+  choose.
+- **Registry entries, file associations and URL protocols**, and adding a
+  folder to **PATH**. All of them are undone on uninstall.
+- **Files outside the install folder** (settings in `%APPDATA%` and similar),
+  optionally kept on uninstall or never overwritten.
+- **Prerequisites and conditions:** a minimum Windows version, and `Check:`
+  expressions that install files or run programs only when needed.
+- **Components:** optional or required parts, such as language packs or
+  extra features, chosen on a Select Components page. Updates remember what
+  was installed, and deselecting a component removes it.
 
 > The release installer for SetupBuilder itself (`dist/`) is built with
 > SetupBuilder, using a custom web UI for both install and uninstall.
@@ -148,14 +159,68 @@ Installers built with SetupBuilder accept:
 | `/DIR="path"` | Install folder (default: the previous installation's folder, else `DefaultDirName`) |
 | `/NORUN` | Skip post-install programs |
 | `/LOG="file"` | Write a detailed log (also records web UI script errors) |
+| `/WAITPID=pid` | First wait, up to 60 seconds, for that process to exit (see [Updating from the app](#updating-from-the-app)) |
+| `/UPDATE` | Only update an existing installation. If the app is not installed, setup installs nothing and exits with code `3` |
+| `/ALLUSERS`, `/CURRENTUSER` | Install for all users or only the current user, when the setup lets the user choose (`InstallScope=preferuser` or `preferglobal`) |
+| `/COMPONENTS="a,b"` | Install exactly these [components](docs/project-file.md#components), plus the required ones. Without it, an update keeps the installed components |
 | `/NATIVEUI` | Use the classic wizard even if a web UI is included (when fallback is allowed) |
 | `/WEBDEVTOOLS` | Enable developer tools (F12) in the web UI |
 | `/?` | Show this help |
 
-Exit codes: `0` success, `1` failed (changes rolled back), `2` cancelled.
+Exit codes: `0` success, `1` failed (changes rolled back), `2` cancelled,
+`3` not installed (only with `/UPDATE`).
+
+With `/UPDATE`, the app counts as installed when its Settings > Apps entry
+points to an existing folder, or when the target folder (`/DIR`, or else
+`DefaultDirName`) contains `uninstall.dat`. A setup built with
+`Uninstaller=no` has neither, so `/UPDATE` always exits with `3` there.
 
 `uninstall.exe` (in the install folder, also started from Settings > Apps)
 accepts `/S`, `/LOG=`, `/NATIVEUI` and `/WEBDEVTOOLS`.
+
+### Updating from the app
+
+SetupBuilder has no update checker, but an app can update itself with a newer
+setup. Run on top of an existing install, setup reuses its folder and updates
+the Settings > Apps entry. On a PC without the app it does a normal first
+install, unless you pass `/UPDATE`: then it installs nothing and exits with
+code `3`. That way, if the user uninstalls the app while an update is under
+way, the update doesn't install it again.
+
+1. Download the new setup to `%TEMP%` and verify it (a SHA-256 from your
+   server, or its Authenticode signature).
+2. Start it with `/S /UPDATE /WAITPID=<the app's process ID>`, then exit the app.
+   Setup waits for the app to close, so its files are no longer in use.
+3. A `postinstall` entry in `[Run]` (without `skipifsilent`) starts the new
+   version afterwards. Add `/NORUN` to skip it.
+
+```cpp
+std::wstring cmd = L"\"" + setup + L"\" /S /UPDATE /WAITPID=" + std::to_wstring(GetCurrentProcessId());
+STARTUPINFOW si = {sizeof(si)};
+PROCESS_INFORMATION pi;
+if (CreateProcessW(setup.c_str(), cmd.data(), nullptr, nullptr, FALSE, 0, nullptr, nullptr, &si, &pi)) {
+    CloseHandle(pi.hThread);
+    CloseHandle(pi.hProcess);
+    ExitProcess(0);
+}
+```
+
+Per-user setups (`PrivilegesRequired=lowest`) update without any prompt.
+Setups that need administrator rights show the UAC prompt even with `/S`.
+
+How a setup updates an existing installation, whether started by the app or
+by hand:
+
+- It installs over the old version in place; it doesn't uninstall first.
+  Files the user or the app created in the folder are left alone.
+- Each file it replaces is first moved to a hidden `_setup_backup.<pid>`
+  folder in the install folder. If the update fails or is cancelled, those
+  files are put back, so the previous version stays intact. The backups are
+  deleted once the update succeeds.
+- Files that the previous version installed in the install folder, but the
+  new version doesn't, are deleted, along with folders that become empty.
+  They are also removed from `uninstall.dat`. Shortcuts from the previous
+  version are only removed by uninstalling.
 
 ## Repository layout
 

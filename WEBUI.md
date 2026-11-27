@@ -54,8 +54,12 @@ falls back to the classic wizard, or shows an error if the fallback is disabled.
 | `license`, `info` | `null` or `{ format: "text" \| "rtf", text, rtf? }`. `text` is always plain text; `rtf` holds the original RTF |
 | `tasks` | Optional shortcuts: `[{ id, text, location, checked }]` |
 | `shortcuts` | All shortcuts: `[{ id, name, location, optional }]` |
-| `postInstall` | Finish-page programs: `[{ id, text, checked }]` (empty with `/NORUN`) |
+| `postInstall` | Finish-page programs: `[{ id, text, checked, components }]` (empty with `/NORUN`). Hide an entry when none of its `components` (if any) were installed |
+| `shared` | Files installed as hard links (`HardLinks=yes`): `[{ size, members }]`. `members` has one component list per copy (`[]` = always installed). The files take `size` bytes once, however many copies are installed, so a selection that installs `n` of the copies needs `(n - 1) * size` bytes less than the component sizes add up to |
+| `sharedSavings` | Those savings, in bytes, for the `checked` selection. `requiredBytes` already subtracts them |
+| `components` | `[{ name, text, checked, installed, fixed, size, sizeText }]`, from `[Components]`. `checked` is the remembered selection on an update, else the default (so a component added since the last install is checked unless it is `unchecked`). `installed` is true when the existing installation has it. `fixed` ones cannot be cleared. `requiredBytes` assumes the `checked` ones |
 | `admin`, `elevated` | All-users install / running elevated |
+| `scope` | `"global"` (all users) or `"user"`. With `InstallScope=preferuser` or `preferglobal`, setup asks before the page opens |
 | `uninstaller`, `appsList` | Whether uninstall.exe and the Settings > Apps entry are created |
 | `wizardColor` | `"#RRGGBB"` from `WizardColor` |
 
@@ -65,7 +69,7 @@ falls back to the classic wizard, or shows an error if the fallback is disabled.
 |---|---|
 | `setup.validateDir(path)` | `{ ok, dir, error, existsNonEmpty, freeBytes, freeText, requiredBytes }`. `dir` is the normalised path; `existsNonEmpty` means the folder already has files (ask before using it) |
 | `setup.browseForFolder(currentPath)` | Chosen folder (with the product folder name appended) or `null` |
-| `setup.install({ dir, tasks })` | Starts installing. `tasks` is an array of task ids to perform (omit for the defaults). Resolves `{ ok: true, dir }` or `{ ok: false, error }` |
+| `setup.install({ dir, tasks, components })` | Starts installing. `tasks` is an array of task ids to perform, `components` an array of component names to install; the `fixed` components are always added (omit either for the defaults). Resolves `{ ok: true, dir }` or `{ ok: false, error }` |
 | `setup.cancel()` | During installation: requests cancellation and rollback. Resolves `{ cancelling }` (`false` once past the point of no return) |
 | `setup.finish({ run })` | After installation: runs the post-install programs whose ids are in `run` (omit for the defaults), then closes setup |
 | `setup.close()` | Closes setup (rejects while installing; call `cancel()` first) |

@@ -77,7 +77,7 @@ BEGIN
     COMBOBOX        IDC_PRIVILEGES, 105, 107, 210, 60, CBS_DROPDOWNLIST | WS_TABSTOP
     LTEXT           "Default install &folder:", -1, 10, 130, 92, 9
     EDITTEXT        IDC_DEFAULTDIR, 105, 128, 330, 13, ES_AUTOHSCROLL
-    LTEXT           "Constants:  {userpf}  {pf}  {localappdata}  {appdata}  {commonappdata}  {userdocs}", -1, 105, 144, 330, 9
+    LTEXT           "Constants:  {autopf}  {userpf}  {pf}  {localappdata}  {appdata}  {commonappdata}  {userdocs}", -1, 105, 144, 330, 9
     LTEXT           "&Output file:", -1, 10, 164, 92, 9
     EDITTEXT        IDC_OUTPUT, 105, 162, 270, 13, ES_AUTOHSCROLL
     PUSHBUTTON      "B&rowse...", IDC_OUTPUT_BROWSE, 380, 161, 55, 15
@@ -109,6 +109,19 @@ BEGIN
     PUSHBUTTON      "Move &Up", IDC_UP, 378, 71, 60, 15
     PUSHBUTTON      "Move &Down", IDC_DOWN, 378, 90, 60, 15
     LTEXT           "Shortcuts are .lnk files on the desktop, in the Start Menu or in the Startup folder.", -1, 10, 183, 360, 9
+END
+
+IDD_PAGE_COMPONENTS DIALOGEX 0, 0, 446, 200
+STYLE DS_SETFONT | DS_CONTROL | WS_CHILD
+FONT 9, "Segoe UI", 400, 0, 0x1
+BEGIN
+    CONTROL         "", IDC_LIST, "SysListView32", LVS_REPORT | LVS_SHOWSELALWAYS | LVS_SINGLESEL | WS_BORDER | WS_TABSTOP, 10, 10, 360, 160
+    PUSHBUTTON      "&Add...", IDC_ADD, 378, 10, 60, 15
+    PUSHBUTTON      "&Edit...", IDC_EDIT, 378, 29, 60, 15
+    PUSHBUTTON      "&Remove", IDC_REMOVE, 378, 48, 60, 15
+    PUSHBUTTON      "Move &Up", IDC_UP, 378, 71, 60, 15
+    PUSHBUTTON      "Move &Down", IDC_DOWN, 378, 90, 60, 15
+    LTEXT           "Parts the user can choose, such as language packs or extra features. Tick a component in a file's, shortcut's or program's settings to make it part of that component. Updates remember the user's choice.", -1, 10, 174, 425, 18
 END
 
 IDD_PAGE_RUN DIALOGEX 0, 0, 446, 200
@@ -186,7 +199,7 @@ BEGIN
 END
 
 // ---------------------------------------------------------------------------
-IDD_EDIT_FILE DIALOGEX 0, 0, 330, 112
+IDD_EDIT_FILE DIALOGEX 0, 0, 330, 168
 STYLE DS_SETFONT | DS_MODALFRAME | DS_CENTER | WS_POPUP | WS_CAPTION | WS_SYSMENU
 CAPTION "Files"
 FONT 9, "Segoe UI", 400, 0, 0x1
@@ -199,11 +212,30 @@ BEGIN
     LTEXT           "&Destination:", -1, 10, 52, 62, 9
     EDITTEXT        IDC_E_DEST, 75, 50, 245, 13, ES_AUTOHSCROLL
     CONTROL         "Include &subfolders", IDC_E_RECURSE, "Button", BS_AUTOCHECKBOX | WS_TABSTOP, 75, 68, 150, 10
-    DEFPUSHBUTTON   "OK", IDOK, 214, 90, 50, 14
-    PUSHBUTTON      "Cancel", IDCANCEL, 270, 90, 50, 14
+    LTEXT           "Co&mponents:", -1, 10, 86, 62, 9
+    CONTROL         "", IDC_E_COMPONENTS, "SysListView32", LVS_LIST | LVS_NOCOLUMNHEADER | WS_BORDER | WS_TABSTOP, 75, 84, 245, 42
+    LTEXT           "", IDC_E_COMPNOTE, 75, 129, 245, 9
+    DEFPUSHBUTTON   "OK", IDOK, 214, 146, 50, 14
+    PUSHBUTTON      "Cancel", IDCANCEL, 270, 146, 50, 14
 END
 
-IDD_EDIT_SHORTCUT DIALOGEX 0, 0, 330, 166
+IDD_EDIT_COMPONENT DIALOGEX 0, 0, 330, 100
+STYLE DS_SETFONT | DS_MODALFRAME | DS_CENTER | WS_POPUP | WS_CAPTION | WS_SYSMENU
+CAPTION "Component"
+FONT 9, "Segoe UI", 400, 0, 0x1
+BEGIN
+    LTEXT           "&Description:", -1, 10, 12, 62, 9
+    EDITTEXT        IDC_E_DESC, 75, 10, 245, 13, ES_AUTOHSCROLL
+    LTEXT           "&Name:", -1, 10, 31, 62, 9
+    EDITTEXT        IDC_E_NAME, 75, 29, 110, 13, ES_AUTOHSCROLL
+    LTEXT           "used in /COMPONENTS= and Check:", -1, 190, 31, 130, 9
+    LTEXT           "&Install:", -1, 10, 50, 62, 9
+    COMBOBOX        IDC_E_COMPMODE, 75, 48, 245, 60, CBS_DROPDOWNLIST | WS_TABSTOP
+    DEFPUSHBUTTON   "OK", IDOK, 214, 78, 50, 14
+    PUSHBUTTON      "Cancel", IDCANCEL, 270, 78, 50, 14
+END
+
+IDD_EDIT_SHORTCUT DIALOGEX 0, 0, 330, 222
 STYLE DS_SETFONT | DS_MODALFRAME | DS_CENTER | WS_POPUP | WS_CAPTION | WS_SYSMENU
 CAPTION "Shortcut"
 FONT 9, "Segoe UI", 400, 0, 0x1
@@ -220,11 +252,14 @@ BEGIN
     EDITTEXT        IDC_E_DESC, 75, 86, 245, 13, ES_AUTOHSCROLL
     CONTROL         "Let the user choose whether to create it (&optional)", IDC_E_OPTIONAL, "Button", BS_AUTOCHECKBOX | WS_TABSTOP, 75, 106, 240, 10
     CONTROL         "&Unchecked by default", IDC_E_UNCHECKED, "Button", BS_AUTOCHECKBOX | WS_TABSTOP, 87, 120, 228, 10
-    DEFPUSHBUTTON   "OK", IDOK, 214, 144, 50, 14
-    PUSHBUTTON      "Cancel", IDCANCEL, 270, 144, 50, 14
+    LTEXT           "Co&mponents:", -1, 10, 140, 62, 9
+    CONTROL         "", IDC_E_COMPONENTS, "SysListView32", LVS_LIST | LVS_NOCOLUMNHEADER | WS_BORDER | WS_TABSTOP, 75, 138, 245, 42
+    LTEXT           "", IDC_E_COMPNOTE, 75, 183, 245, 9
+    DEFPUSHBUTTON   "OK", IDOK, 214, 200, 50, 14
+    PUSHBUTTON      "Cancel", IDCANCEL, 270, 200, 50, 14
 END
 
-IDD_EDIT_RUN DIALOGEX 0, 0, 330, 200
+IDD_EDIT_RUN DIALOGEX 0, 0, 330, 256
 STYLE DS_SETFONT | DS_MODALFRAME | DS_CENTER | WS_POPUP | WS_CAPTION | WS_SYSMENU
 CAPTION "Run Program"
 FONT 9, "Segoe UI", 400, 0, 0x1
@@ -244,14 +279,17 @@ BEGIN
     CONTROL         "Checkbox is &checked by default", IDC_E_CHECKED, "Button", BS_AUTOCHECKBOX | WS_TABSTOP, 75, 134, 240, 10
     CONTROL         "&Skip during silent installs", IDC_E_SKIPSILENT, "Button", BS_AUTOCHECKBOX | WS_TABSTOP, 75, 148, 240, 10
     CONTROL         "Keep &administrator rights (admin installs only)", IDC_E_ASADMIN, "Button", BS_AUTOCHECKBOX | WS_TABSTOP, 75, 162, 240, 10
-    DEFPUSHBUTTON   "OK", IDOK, 214, 180, 50, 14
-    PUSHBUTTON      "Cancel", IDCANCEL, 270, 180, 50, 14
+    LTEXT           "Co&mponents:", -1, 10, 180, 62, 9
+    CONTROL         "", IDC_E_COMPONENTS, "SysListView32", LVS_LIST | LVS_NOCOLUMNHEADER | WS_BORDER | WS_TABSTOP, 75, 178, 245, 42
+    LTEXT           "", IDC_E_COMPNOTE, 75, 223, 245, 9
+    DEFPUSHBUTTON   "OK", IDOK, 214, 236, 50, 14
+    PUSHBUTTON      "Cancel", IDCANCEL, 270, 236, 50, 14
 END
 
 // ---------------------------------------------------------------------------
 VS_VERSION_INFO VERSIONINFO
- FILEVERSION 2,0,0,0
- PRODUCTVERSION 2,0,0,0
+ FILEVERSION 2,4,0,0
+ PRODUCTVERSION 2,4,0,0
  FILEFLAGSMASK VS_FFI_FILEFLAGSMASK
  FILEOS VOS_NT_WINDOWS32
  FILETYPE VFT_APP
@@ -261,9 +299,9 @@ BEGIN
         BLOCK "040904b0"
         BEGIN
             VALUE "FileDescription", "SetupBuilder"
-            VALUE "FileVersion", "2.0.0.0"
+            VALUE "FileVersion", "2.4.0.0"
             VALUE "ProductName", "SetupBuilder"
-            VALUE "ProductVersion", "2.0.0.0"
+            VALUE "ProductVersion", "2.4.0.0"
             VALUE "OriginalFilename", "SetupBuilder.exe"
         END
     END

@@ -29,7 +29,7 @@ using sp::ShortcutEntry;
 using Microsoft::WRL::ComPtr;
 
 enum { WM_APP_LOG = WM_APP + 1, WM_APP_PROGRESS, WM_APP_DONE, WM_APP_RELAYOUT };
-enum { PAGE_APP, PAGE_FILES, PAGE_SHORTCUTS, PAGE_RUN, PAGE_OPTIONS, PAGE_WEBUI, PAGE_COUNT };
+enum { PAGE_APP, PAGE_FILES, PAGE_SHORTCUTS, PAGE_RUN, PAGE_COMPONENTS, PAGE_OPTIONS, PAGE_WEBUI, PAGE_COUNT };
 
 struct DoneMsg {
     bool ok = false;
@@ -256,10 +256,21 @@ static void UpdateCueBanners() {
     }
 }
 
+static const struct { const wchar_t* value; const wchar_t* text; } kScopes[] = {
+    {L"user", L"Current user only (no administrator rights)"},
+    {L"global", L"All users (requires administrator)"},
+    {L"preferuser", L"Let the user choose; current user by default"},
+    {L"preferglobal", L"Let the user choose; all users by default"},
+};
+
 static void FillAppPage() {
     HWND p = g.pages[PAGE_APP];
     for (auto& f : kAppFields) SetDlgItemTextW(p, f.id, Raw(f.key).c_str());
-    SendDlgItemMessageW(p, IDC_PRIVILEGES, CB_SETCURSEL, IEquals(g.proj.Get(L"PrivilegesRequired"), L"admin") ? 1 : 0, 0);
+    std::wstring scope = InstallScope(g.proj);
+    int sel = 0;
+    for (int i = 0; i < (int)ARRAYSIZE(kScopes); ++i)
+        if (scope == kScopes[i].value) sel = i;
+    SendDlgItemMessageW(p, IDC_PRIVILEGES, CB_SETCURSEL, sel, 0);
     UpdateCueBanners();
 }
 
@@ -267,8 +278,7 @@ static INT_PTR CALLBACK AppPageProc(HWND h, UINT msg, WPARAM wp, LPARAM) {
     switch (msg) {
     case WM_INITDIALOG:
         EnableThemeDialogTexture(h, ETDT_ENABLETAB);
-        SendDlgItemMessageW(h, IDC_PRIVILEGES, CB_ADDSTRING, 0, (LPARAM)L"Current user only (no administrator rights)");
-        SendDlgItemMessageW(h, IDC_PRIVILEGES, CB_ADDSTRING, 0, (LPARAM)L"All users (requires administrator)");
+        for (auto& s : kScopes) SendDlgItemMessageW(h, IDC_PRIVILEGES, CB_ADDSTRING, 0, (LPARAM)s.text);
         return TRUE;
     case WM_COMMAND: {
         int id = LOWORD(wp);
@@ -280,8 +290,11 @@ static INT_PTR CALLBACK AppPageProc(HWND h, UINT msg, WPARAM wp, LPARAM) {
                     if (id == IDC_APPNAME) UpdateCueBanners();
                 }
         } else if (id == IDC_PRIVILEGES && HIWORD(wp) == CBN_SELCHANGE) {
-            bool admin = SendDlgItemMessageW(h, IDC_PRIVILEGES, CB_GETCURSEL, 0, 0) == 1;
-            g.proj.Set(L"PrivilegesRequired", admin ? L"admin" : L"lowest");
+            int sel = (int)SendDlgItemMessageW(h, IDC_PRIVILEGES, CB_GETCURSEL, 0, 0);
+            if (sel >= 0 && sel < (int)ARRAYSIZE(kScopes)) {
+                g.proj.setup.erase(L"privilegesrequired");  // replaced by InstallScope
+                g.proj.Set(L"InstallScope", kScopes[sel].value);
+            }
             MarkDirty();
             UpdateCueBanners();
         } else if (id == IDC_OUTPUT_BROWSE) {
@@ -512,6 +525,181 @@ static INT_PTR CALLBACK WebUiPageProc(HWND h, UINT msg, WPARAM wp, LPARAM) {
 }
 
 // ===========================================================================
+// Components: the checklist in the Files / Shortcuts / Run editors
+// ===========================================================================
+static std::wstring SpacedLower(std::wstring s) {
+    std::replace(s.begin(), s.end(), L',', L' ');
+    return L" " + sp::Lower(s) + L" ";
+}
+
+static bool ListHas(const std::wstring& list, const std::wstring& name) {
+    return SpacedLower(list).find(L" " + sp::Lower(name) + L" ") != std::wstring::npos;
+}
+
+static void InitComponentChecks(HWND dlg, const std::wstring& selected) {
+    HWND lv = GetDlgItem(dlg, IDC_E_COMPONENTS);
+    ListView_SetExtendedListViewStyle(lv, LVS_EX_CHECKBOXES);
+    for (size_t i = 0; i < g.proj.components.size(); ++i) {
+        const auto& c = g.proj.components[i];
+        std::wstring text = c.desc.empty() ? c.name : c.desc;
+        LVITEMW it = {LVIF_TEXT | LVIF_PARAM};
+        it.iItem = (int)i;
+        it.pszText = text.data();
+        it.lParam = (LPARAM)i;
+        ListView_InsertItem(lv, &it);
+        ListView_SetCheckState(lv, (int)i, ListHas(selected, c.name));
+    }
+    bool none = g.proj.components.empty();
+    EnableWindow(lv, !none);
+    SetDlgItemTextW(dlg, IDC_E_COMPNOTE, none ? L"Add components on the Components tab to make this optional."
+                                              : L"None ticked: always included. Several: included with any of them.");
+}
+
+static std::wstring ReadComponentChecks(HWND dlg) {
+    HWND lv = GetDlgItem(dlg, IDC_E_COMPONENTS);
+    std::wstring out;
+    for (size_t i = 0; i < g.proj.components.size(); ++i)
+        if (ListView_GetCheckState(lv, (int)i)) out += (out.empty() ? L"" : L" ") + g.proj.components[i].name;
+    return out;
+}
+
+// Calls fn on every Components list in the project.
+template <class Fn>
+static void ForEachComponentList(Fn fn) {
+    for (auto& f : g.proj.files) fn(f.components);
+    for (auto& s : g.proj.shortcuts) fn(s.components);
+    for (auto& r : g.proj.run) fn(r.components);
+    for (auto& r : g.proj.uninstallRun) fn(r.components);
+    for (auto& r : g.proj.registry) fn(r.components);
+    for (auto& a : g.proj.assocs) fn(a.components);
+}
+
+static int ComponentUses(const std::wstring& name) {
+    int n = 0;
+    ForEachComponentList([&](std::wstring& list) { n += ListHas(list, name); });
+    return n;
+}
+
+// Renames (to = new name) or removes (to empty) a component in every list.
+static void ReplaceComponentRefs(const std::wstring& from, const std::wstring& to) {
+    ForEachComponentList([&](std::wstring& list) {
+        if (!ListHas(list, from)) return;
+        std::wstring spaced = list, out;
+        std::replace(spaced.begin(), spaced.end(), L',', L' ');
+        for (auto& n : sp::Words(spaced)) {
+            std::wstring v = IEquals(n, from) ? to : n;
+            if (!v.empty()) out += (out.empty() ? L"" : L" ") + v;
+        }
+        list = out;
+    });
+}
+
+// ===========================================================================
+// Components page
+// ===========================================================================
+static const wchar_t* const kCompModes[] = {L"Optional, selected by default", L"Optional, not selected by default",
+                                            L"Required (always installed)"};
+
+static int CompMode(const std::wstring& flags) { return HasFlag(flags, L"fixed") ? 2 : HasFlag(flags, L"unchecked") ? 1 : 0; }
+
+static void RefreshComponents(int select = -1) {
+    std::vector<std::vector<std::wstring>> rows;
+    const wchar_t* shortMode[] = {L"Selected", L"Not selected", L"Required"};
+    for (auto& c : g.proj.components) {
+        int uses = ComponentUses(c.name);
+        rows.push_back({c.desc, c.name, shortMode[CompMode(c.flags)], uses ? std::to_wstring(uses) : L"-"});
+    }
+    SetRows(g.pages[PAGE_COMPONENTS], rows, select);
+}
+
+struct CompEdit {
+    sp::ComponentEntry e;
+    int index;  // -1 = new
+};
+
+static INT_PTR CALLBACK ComponentEditProc(HWND h, UINT msg, WPARAM wp, LPARAM lp) {
+    CompEdit* c = (CompEdit*)GetWindowLongPtrW(h, DWLP_USER);
+    switch (msg) {
+    case WM_INITDIALOG:
+        SetWindowLongPtrW(h, DWLP_USER, lp);
+        c = (CompEdit*)lp;
+        SetDlgItemTextW(h, IDC_E_DESC, c->e.desc.c_str());
+        SetDlgItemTextW(h, IDC_E_NAME, c->e.name.c_str());
+        SendDlgItemMessageW(h, IDC_E_DESC, EM_SETCUEBANNER, TRUE, (LPARAM)L"e.g. German language pack");
+        SendDlgItemMessageW(h, IDC_E_NAME, EM_SETCUEBANNER, TRUE, (LPARAM)L"(from the description)");
+        for (auto* m : kCompModes) SendDlgItemMessageW(h, IDC_E_COMPMODE, CB_ADDSTRING, 0, (LPARAM)m);
+        SendDlgItemMessageW(h, IDC_E_COMPMODE, CB_SETCURSEL, CompMode(c->e.flags), 0);
+        return TRUE;
+    case WM_COMMAND:
+        switch (LOWORD(wp)) {
+        case IDOK: {
+            std::wstring desc = sp::Trim(GetItemText(h, IDC_E_DESC)), name = sp::Lower(sp::Trim(GetItemText(h, IDC_E_NAME)));
+            if (desc.empty() && name.empty()) { Error(h, L"Please enter a description."); break; }
+            if (name.empty()) {  // "German language pack" -> "german-language-pack"
+                for (wchar_t ch : sp::Lower(desc)) {
+                    if (iswalnum(ch) && ch < 128) name += ch;
+                    else if (!name.empty() && name.back() != L'-') name += L'-';
+                }
+                while (!name.empty() && name.back() == L'-') name.pop_back();
+                if (name.empty()) name = L"component";
+            }
+            if (name.find_first_not_of(L"abcdefghijklmnopqrstuvwxyz0123456789_-.") != std::wstring::npos) {
+                Error(h, L"The name may only contain letters a-z, digits, _ - and .");
+                break;
+            }
+            bool taken = false;
+            for (size_t i = 0; i < g.proj.components.size(); ++i)
+                if ((int)i != c->index && IEquals(g.proj.components[i].name, name)) taken = true;
+            if (taken) { Error(h, L"Another component already has this name."); break; }
+            int mode = (int)SendDlgItemMessageW(h, IDC_E_COMPMODE, CB_GETCURSEL, 0, 0);
+            c->e.desc = desc;
+            c->e.name = name;
+            c->e.flags = mode == 2 ? L"fixed" : mode == 1 ? L"unchecked" : L"";
+            EndDialog(h, IDOK);
+            break;
+        }
+        case IDCANCEL:
+            EndDialog(h, IDCANCEL);
+            break;
+        }
+        return TRUE;
+    }
+    return FALSE;
+}
+
+static void EditComponent(int i, bool isNew) {
+    CompEdit c;
+    c.index = isNew ? -1 : i;
+    if (!isNew) c.e = g.proj.components[i];
+    if (DialogBoxParamW(g.inst, MAKEINTRESOURCEW(IDD_EDIT_COMPONENT), g.main, ComponentEditProc, (LPARAM)&c) != IDOK) return;
+    if (isNew) {
+        g.proj.components.push_back(c.e);
+        i = (int)g.proj.components.size() - 1;
+    } else {
+        if (!IEquals(g.proj.components[i].name, c.e.name)) ReplaceComponentRefs(g.proj.components[i].name, c.e.name);
+        g.proj.components[i] = c.e;
+    }
+    MarkDirty();
+    RefreshComponents(i);
+}
+
+static void RemoveComponent(int i) {
+    if (i < 0) return;
+    std::wstring name = g.proj.components[i].name;
+    int uses = ComponentUses(name);
+    if (uses) {
+        std::wstring q = std::to_wstring(uses) + L" file, shortcut or program entr" + (uses == 1 ? L"y uses" : L"ies use") + L" \"" +
+                         g.proj.components[i].desc + L"\".\n\nRemove the component? Those entries are then no longer tied to it "
+                         L"(an entry with no other component is always included).";
+        if (MessageBoxW(g.main, q.c_str(), L"SetupBuilder", MB_YESNO | MB_ICONWARNING) != IDYES) return;
+        ReplaceComponentRefs(name, L"");
+    }
+    g.proj.components.erase(g.proj.components.begin() + i);
+    MarkDirty();
+    RefreshComponents(std::min(i, (int)g.proj.components.size() - 1));
+}
+
+// ===========================================================================
 // Files page
 // ===========================================================================
 static void RefreshFiles(int select = -1) {
@@ -528,7 +716,9 @@ static INT_PTR CALLBACK FileEditProc(HWND h, UINT msg, WPARAM wp, LPARAM lp) {
         e = (FileEntry*)lp;
         SetDlgItemTextW(h, IDC_E_SOURCE, e->source.c_str());
         SetDlgItemTextW(h, IDC_E_DEST, e->destDir.c_str());
+        SendDlgItemMessageW(h, IDC_E_DEST, EM_SETCUEBANNER, TRUE, (LPARAM)L"{app}, {app}\\data, {appdata}\\MyApp, {tmp} ...");
         Check(h, IDC_E_RECURSE, e->recurse);
+        InitComponentChecks(h, e->components);
         return TRUE;
     case WM_COMMAND:
         switch (LOWORD(wp)) {
@@ -549,10 +739,15 @@ static INT_PTR CALLBACK FileEditProc(HWND h, UINT msg, WPARAM wp, LPARAM lp) {
             std::wstring src = sp::Trim(GetItemText(h, IDC_E_SOURCE)), dest = sp::Trim(GetItemText(h, IDC_E_DEST));
             if (src.empty()) { Error(h, L"Please enter a source file, folder or wildcard."); break; }
             if (dest.empty()) dest = L"{app}";
-            if (!sp::IStartsWith(dest, L"{app}")) { Error(h, L"The destination must be {app} or a folder inside it, e.g. {app}\\data."); break; }
+            if (dest[0] != L'{') {
+                Error(h, L"The destination must start with a folder constant: {app} (or a folder inside it, e.g. {app}\\data), "
+                         L"{appdata}, {localappdata}, {commonappdata}, {userdocs} or {tmp}.");
+                break;
+            }
             e->source = src;
             e->destDir = dest;
             e->recurse = IsChecked(h, IDC_E_RECURSE);
+            e->components = ReadComponentChecks(h);
             EndDialog(h, IDOK);
             break;
         }
@@ -631,6 +826,7 @@ static INT_PTR CALLBACK ShortcutEditProc(HWND h, UINT msg, WPARAM wp, LPARAM lp)
         Check(h, IDC_E_UNCHECKED, HasFlag(e->flags, L"unchecked"));
         EnableWindow(GetDlgItem(h, IDC_E_UNCHECKED), IsChecked(h, IDC_E_OPTIONAL));
         EnableWindow(GetDlgItem(h, IDC_E_DESC), IsChecked(h, IDC_E_OPTIONAL));
+        InitComponentChecks(h, e->components);
         return TRUE;
     }
     case WM_COMMAND:
@@ -654,6 +850,7 @@ static INT_PTR CALLBACK ShortcutEditProc(HWND h, UINT msg, WPARAM wp, LPARAM lp)
             bool optional = IsChecked(h, IDC_E_OPTIONAL);
             e->desc = optional ? GetItemText(h, IDC_E_DESC) : L"";
             e->flags = optional ? (IsChecked(h, IDC_E_UNCHECKED) ? L"optional unchecked" : L"optional") : L"";
+            e->components = ReadComponentChecks(h);
             EndDialog(h, IDOK);
             break;
         }
@@ -749,6 +946,7 @@ static INT_PTR CALLBACK RunEditProc(HWND h, UINT msg, WPARAM wp, LPARAM lp) {
         Check(h, IDC_E_SKIPSILENT, HasFlag(r->e.flags, L"skipifsilent"));
         Check(h, IDC_E_ASADMIN, HasFlag(r->e.flags, L"runascurrentuser"));
         UpdateRunControls(h);
+        InitComponentChecks(h, r->e.components);
         return TRUE;
     }
     case WM_COMMAND:
@@ -777,6 +975,7 @@ static INT_PTR CALLBACK RunEditProc(HWND h, UINT msg, WPARAM wp, LPARAM lp) {
             r->e.workDir = GetItemText(h, IDC_E_WORKDIR);
             r->e.desc = GetItemText(h, IDC_E_DESC);
             r->e.flags = flags;
+            r->e.components = ReadComponentChecks(h);
             r->when = when;
             EndDialog(h, IDOK);
             break;
@@ -865,6 +1064,15 @@ static void ListAction(HWND h, int id) {
             if (MoveItem(g.proj.shortcuts, sel, id == IDC_UP ? -1 : 1)) { MarkDirty(); RefreshShortcuts(sel + (id == IDC_UP ? -1 : 1)); }
             break;
         }
+    } else if (page == PAGE_COMPONENTS) {
+        switch (id) {
+        case IDC_ADD: EditComponent(-1, true); break;
+        case IDC_EDIT: if (sel >= 0) EditComponent(sel, false); break;
+        case IDC_REMOVE: RemoveComponent(sel); break;
+        case IDC_UP: case IDC_DOWN:
+            if (MoveItem(g.proj.components, sel, id == IDC_UP ? -1 : 1)) { MarkDirty(); RefreshComponents(sel + (id == IDC_UP ? -1 : 1)); }
+            break;
+        }
     } else if (page == PAGE_RUN) {
         auto rows = RunRows();
         switch (id) {
@@ -937,6 +1145,7 @@ static void FillAll() {
     RefreshFiles();
     RefreshShortcuts();
     RefreshRun();
+    RefreshComponents();
     g.loading = false;
     UpdateTitle();
 }
@@ -1081,6 +1290,7 @@ static void LayoutPages() {
 }
 
 static void ShowPage(int i) {
+    if (i == PAGE_COMPONENTS) RefreshComponents(Selected(g.pages[PAGE_COMPONENTS]));  // "Used by" counts
     for (int k = 0; k < PAGE_COUNT; ++k) ShowWindow(g.pages[k], k == i ? SW_SHOW : SW_HIDE);
 }
 
@@ -1095,7 +1305,7 @@ static INT_PTR CALLBACK MainProc(HWND h, UINT msg, WPARAM wp, LPARAM lp) {
         SendMessageW(h, WM_SETICON, ICON_SMALL, (LPARAM)g.iconSmall);
         SendMessageW(g.log, EM_SETLIMITTEXT, 0, 0);
         SendMessageW(g.progress, PBM_SETRANGE32, 0, 1000);
-        const wchar_t* titles[] = {L"Application", L"Files", L"Shortcuts", L"Run Programs", L"Options", L"Web UI"};
+        const wchar_t* titles[] = {L"Application", L"Files", L"Shortcuts", L"Run Programs", L"Components", L"Options", L"Web UI"};
         for (int i = 0; i < PAGE_COUNT; ++i) {
             TCITEMW ti = {TCIF_TEXT};
             ti.pszText = (LPWSTR)titles[i];
@@ -1103,12 +1313,14 @@ static INT_PTR CALLBACK MainProc(HWND h, UINT msg, WPARAM wp, LPARAM lp) {
         }
         struct { int id; DLGPROC proc; } pages[] = {{IDD_PAGE_APP, AppPageProc}, {IDD_PAGE_FILES, ListPageProc},
                                                     {IDD_PAGE_SHORTCUTS, ListPageProc}, {IDD_PAGE_RUN, ListPageProc},
+                                                    {IDD_PAGE_COMPONENTS, ListPageProc},
                                                     {IDD_PAGE_OPTIONS, OptionsPageProc}, {IDD_PAGE_WEBUI, WebUiPageProc}};
         for (int i = 0; i < PAGE_COUNT; ++i)
             g.pages[i] = CreateDialogParamW(g.inst, MAKEINTRESOURCEW(pages[i].id), h, pages[i].proc, 0);
         InitList(g.pages[PAGE_FILES], {{L"Source", 190}, {L"Destination", 110}, {L"Subfolders", 50}});
         InitList(g.pages[PAGE_SHORTCUTS], {{L"Name", 90}, {L"Location", 60}, {L"Target", 145}, {L"Optional", 55}});
         InitList(g.pages[PAGE_RUN], {{L"When", 65}, {L"Program", 135}, {L"Parameters", 75}, {L"Description", 75}});
+        InitList(g.pages[PAGE_COMPONENTS], {{L"Description", 150}, {L"Name", 80}, {L"Install", 80}, {L"Used by", 45}});
         DragAcceptFiles(g.pages[PAGE_FILES], TRUE);
         LayoutPages();
         ShowPage(0);
@@ -1153,7 +1365,7 @@ static INT_PTR CALLBACK MainProc(HWND h, UINT msg, WPARAM wp, LPARAM lp) {
         case ID_BUILD_TEST: if (!g.building) TestInstaller(); break;
         case ID_BUILD_FOLDER: OpenOutputFolder(); break;
         case ID_HELP_ABOUT:
-            MessageBoxW(h, L"SetupBuilder 2.3\n\nBuilds Windows installers with a classic setup wizard, LZMS "
+            MessageBoxW(h, L"SetupBuilder 2.4\n\nBuilds Windows installers with a classic setup wizard, LZMS "
                            L"compression, shortcuts, post-install programs, an uninstaller and an entry in "
                            L"Settings > Apps.\n\nCommand-line compiler: SetupBuilderCmd.exe <project.setup>",
                         L"About SetupBuilder", MB_OK | MB_ICONINFORMATION);

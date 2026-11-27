@@ -1,4 +1,4 @@
-SetupBuilder 2.1
+SetupBuilder 2.4
 ================
 
 SetupBuilder creates single-file Windows installers with a classic setup
@@ -23,7 +23,9 @@ Command line
 Exit code 0 means success, 1 a build error, 2 a usage error.
 
 Installers you build accept:
-  /S  /DIR="path"  /NORUN  /LOG="file"  /NATIVEUI  /WEBDEVTOOLS  /?
+  /S  /DIR="path"  /NORUN  /LOG="file"  /WAITPID=pid  /UPDATE
+  /ALLUSERS  /CURRENTUSER  /COMPONENTS="a,b"  /NATIVEUI  /WEBDEVTOOLS  /?
+Exit codes: 0 success, 1 failed, 2 cancelled, 3 not installed (/UPDATE).
 
 Web user interfaces
 -------------------
@@ -33,6 +35,6 @@ starting points.
 
 Third-party notices
 -------------------
-SetupBuilder and the installers it builds contain the Microsoft Edge WebView2
-loader. See THIRD-PARTY-NOTICES.txt; include that notice with installers you
-distribute.
+SetupBuilder, and the installers it builds with a web UI, contain the
+Microsoft Edge WebView2 loader. See THIRD-PARTY-NOTICES.txt; include that
+notice with installers you distribute.

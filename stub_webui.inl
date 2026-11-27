@@ -148,6 +148,13 @@ static std::wstring JStr(const std::wstring& s) {
 }
 static std::wstring JBool(bool b) { return b ? L"true" : L"false"; }
 
+// "a b" -> ["a","b"]
+static std::wstring JsonNames(const std::wstring& list) {
+    std::wstring r = L"[";
+    for (auto& n : Words(list)) r += (r.size() > 1 ? L"," : L"") + JStr(n);
+    return r + L"]";
+}
+
 // ===========================================================================
 // State
 // ===========================================================================
@@ -307,6 +314,7 @@ static std::wstring InfoJson() {
     kv(L"requiredText", JStr(FormatSize(g.requiredBytes)));
     kv(L"allowChangeDir", JBool(cfg.GetBool(L"AllowChangeDir", true)));
     kv(L"admin", JBool(g.admin));
+    kv(L"scope", g.admin ? L"\"global\"" : L"\"user\"");
     kv(L"elevated", JBool(g.elevated));
     kv(L"uninstaller", JBool(cfg.GetBool(L"Uninstaller", true)));
     kv(L"appsList", JBool(RegisterInAppsList()));
@@ -336,12 +344,37 @@ static std::wstring InfoJson() {
     std::wstring post = L"[";
     for (size_t i = 0; i < cfg.run.size() && !g.noRun; ++i) {
         const RunEntry& r = cfg.run[i];
-        if (!HasFlag(r.flags, L"postinstall")) continue;
+        if (!HasFlag(r.flags, L"postinstall") || !CheckPasses(r.check, r.file)) continue;
         if (post.size() > 1) post += L",";
         post += L"{\"id\":" + std::to_wstring(i) + L",\"text\":" + JStr(StripAmp(RunCheckText(r))) + L",\"checked\":" +
-                JBool(!HasFlag(r.flags, L"unchecked")) + L"}";
+                JBool(!HasFlag(r.flags, L"unchecked")) + L",\"components\":" + JsonNames(r.components) + L"}";
     }
     kv(L"postInstall", post + L"]");
+
+    std::wstring comps = L"[";
+    for (auto& c : cfg.components) {
+        if (comps.size() > 1) comps += L",";
+        ULONGLONG bytes = _wcstoui64(c.size.c_str(), nullptr, 10);
+        comps += L"{\"name\":" + JStr(c.name) + L",\"text\":" + JStr(c.desc) + L",\"checked\":" + JBool(ComponentSelected(c.name)) +
+                 L",\"installed\":" + JBool(g.compInstalled.count(Lower(c.name)) > 0) +
+                 L",\"fixed\":" + JBool(HasFlag(c.flags, L"fixed")) + L",\"size\":" + std::to_wstring(bytes) +
+                 L",\"sizeText\":" + JStr(bytes ? FormatSize(bytes) : L"") + L"}";
+    }
+    kv(L"components", comps + L"]");
+
+    std::wstring shared = L"[";
+    for (auto& h : cfg.shared) {
+        if (shared.size() > 1) shared += L",";
+        shared += L"{\"size\":" + std::to_wstring(_wcstoui64(h.size.c_str(), nullptr, 10)) + L",\"members\":[";
+        bool first = true;
+        for (auto& m : Split(h.members, L'|')) {
+            shared += (first ? L"" : L",") + JsonNames(m);
+            first = false;
+        }
+        shared += L"]}";
+    }
+    kv(L"shared", shared + L"]");
+    kv(L"sharedSavings", std::to_wstring(SharedSavings()));
     return s + L"}";
 }
 
@@ -662,6 +695,16 @@ static void HandleWebCommand(WebCmd& c) {
                 if (HasFlag(cfg.shortcuts[i].flags, L"optional")) sel[i] = false;
             for (auto& v : tasks.a)
                 if (v.t == JValue::kNum && v.n >= 0 && (size_t)v.n < sel.size()) sel[(size_t)v.n] = true;
+        }
+        const JValue& comps = c.args[L"components"];
+        if (comps.t == JValue::kArr) {  // exactly these, plus the required ones
+            for (auto& comp : cfg.components) g.compSel[comp.name] = HasFlag(comp.flags, L"fixed");
+            for (auto& v : comps.a) {
+                std::wstring n = Lower(v.Text(L""));
+                if (g.compSel.count(n)) g.compSel[n] = true;
+                else return WebReply(c, L"{\"ok\":false,\"error\":" + JStr(L"Unknown component: " + v.Text(L"")) + L"}");
+            }
+            UpdateRequiredBytes();
         }
         std::wstring err;
         if (!BeginInstall(sel, err)) return WebReply(c, L"{\"ok\":false,\"error\":" + JStr(err) + L"}");
@@ -1024,25 +1067,6 @@ static LRESULT CALLBACK WebWndProc(HWND h, UINT msg, WPARAM wp, LPARAM lp) {
         return 0;
     }
     return DefWindowProcW(h, msg, wp, lp);
-}
-
-static void DeleteTree(const std::wstring& dir) {
-    WIN32_FIND_DATAW fd;
-    HANDLE f = FindFirstFileW((dir + L"\\*").c_str(), &fd);
-    if (f != INVALID_HANDLE_VALUE) {
-        do {
-            if (!wcscmp(fd.cFileName, L".") || !wcscmp(fd.cFileName, L"..")) continue;
-            std::wstring p = dir + L"\\" + fd.cFileName;
-            if ((fd.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) && !(fd.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT)) {
-                DeleteTree(p);
-            } else {
-                SetFileAttributesW(p.c_str(), FILE_ATTRIBUTE_NORMAL);
-                DeleteFileW(p.c_str());
-            }
-        } while (FindNextFileW(f, &fd));
-        FindClose(f);
-    }
-    RemoveDirectoryW(dir.c_str());
 }
 
 // Runs the web UI. Returns false (with gw.failReason set) if it could not be

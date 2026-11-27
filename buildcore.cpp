@@ -1,5 +1,7 @@
 // SetupBuilder core - see buildcore.h.
 #include "buildcore.h"
+#include "condition.h"
+#include <bcrypt.h>
 #include <compressapi.h>
 #include <shellapi.h>
 #include <shlobj.h>
@@ -12,6 +14,7 @@
 #include <thread>
 
 #pragma comment(lib, "cabinet.lib")
+#pragma comment(lib, "bcrypt.lib")
 #pragma comment(lib, "shell32.lib")
 #pragma comment(lib, "ole32.lib")
 
@@ -21,8 +24,8 @@ namespace sb {
 
 const wchar_t* const kSetupKeys[] = {
     L"AppId", L"AppName", L"AppVersion", L"AppPublisher", L"AppCopyright", L"AppURL", L"DefaultDirName",
-    L"PrivilegesRequired", L"OutputFile", L"LicenseFile", L"InfoBeforeFile", L"SetupIcon", L"WizardColor",
-    L"Compression", L"DiskSliceSize", L"Uninstaller", L"CreateUninstallRegKey", L"AllowChangeDir",
+    L"InstallScope", L"PrivilegesRequired", L"MinVersion", L"AddToPath", L"OutputFile", L"LicenseFile", L"InfoBeforeFile", L"SetupIcon", L"WizardColor",
+    L"Compression", L"DiskSliceSize", L"HardLinks", L"Uninstaller", L"CreateUninstallRegKey", L"AllowChangeDir",
     L"UseCustomUI", L"CustomUI", L"CustomUIFallback", L"CustomUISize", L"UninstallCustomUI", L"UninstallCustomUISize"};
 const size_t kSetupKeyCount = sizeof(kSetupKeys) / sizeof(kSetupKeys[0]);
 
@@ -141,7 +144,7 @@ Project NewProject() {
     Project p;
     p.Set(L"AppName", L"My Application");
     p.Set(L"AppVersion", L"1.0");
-    p.Set(L"PrivilegesRequired", L"lowest");
+    p.Set(L"InstallScope", L"user");
     p.Set(L"Compression", L"lzms");
     p.Set(L"Uninstaller", L"yes");
     p.Set(L"CreateUninstallRegKey", L"yes");
@@ -160,10 +163,19 @@ std::wstring MakeRelative(const Project& p, const std::wstring& absPath) {
     return absPath;
 }
 
-static bool IsAdmin(const Project& p) { return IEquals(p.Get(L"PrivilegesRequired", L"lowest"), L"admin"); }
+std::wstring InstallScope(const Project& p) {
+    std::wstring s = Lower(p.Get(L"InstallScope"));
+    if (s.empty()) {
+        std::wstring priv = Lower(p.Get(L"PrivilegesRequired", L"lowest"));
+        return priv == L"lowest" ? L"user" : priv == L"admin" ? L"global" : L"";
+    }
+    return s == L"user" || s == L"global" || s == L"preferuser" || s == L"preferglobal" ? s : L"";
+}
 
 std::wstring DefaultDirName(const Project& p) {
-    return p.Get(L"DefaultDirName", (IsAdmin(p) ? L"{pf}\\" : L"{userpf}\\") + p.Get(L"AppName", L"MyApp"));
+    std::wstring scope = InstallScope(p);
+    const wchar_t* base = scope == L"global" ? L"{pf}\\" : scope == L"user" ? L"{userpf}\\" : L"{autopf}\\";
+    return p.Get(L"DefaultDirName", base + p.Get(L"AppName", L"MyApp"));
 }
 
 static std::wstring SafeFileName(const std::wstring& s) {
@@ -245,7 +257,7 @@ Project LoadProject(const std::wstring& path) {
             if (close == std::wstring::npos) Fail(L"Line %d: missing ']'", lineNo);
             section = Lower(Trim(line.substr(1, close - 1)));
             if (section != L"setup" && section != L"files" && section != L"run" && section != L"uninstallrun" &&
-                section != L"shortcuts")
+                section != L"shortcuts" && section != L"registry" && section != L"associations" && section != L"components")
                 Fail(L"Line %d: unknown section [%s]", lineNo, section.c_str());
             continue;
         }
@@ -265,19 +277,37 @@ Project LoadProject(const std::wstring& path) {
         std::map<std::wstring, std::wstring> kv;
         ParseEntry(line, lineNo, kv);
         if (section == L"files") {
-            CheckKeys(kv, lineNo, {L"source", L"destdir", L"flags"});
+            CheckKeys(kv, lineNo, {L"source", L"destdir", L"flags", L"check", L"components"});
             FileEntry f;
             f.source = KV(kv, L"source");
             f.destDir = KV(kv, L"destdir").empty() ? L"{app}" : KV(kv, L"destdir");
             for (auto& fl : Words(KV(kv, L"flags"))) {
                 if (IEquals(fl, L"recursesubdirs")) f.recurse = true;
+                else if (IEquals(fl, L"onlyifdoesntexist") || IEquals(fl, L"uninsneveruninstall")) f.flags += (f.flags.empty() ? L"" : L" ") + Lower(fl);
                 else Fail(L"Line %d: unknown flag \"%s\"", lineNo, fl.c_str());
             }
+            f.check = KV(kv, L"check");
+            f.components = KV(kv, L"components");
             f.line = lineNo;
             p.files.push_back(f);
+        } else if (section == L"components") {
+            CheckKeys(kv, lineNo, {L"name", L"description", L"flags"});
+            p.components.push_back({KV(kv, L"name"), KV(kv, L"description"), KV(kv, L"flags"), L"", lineNo});
+        } else if (section == L"registry") {
+            CheckKeys(kv, lineNo, {L"root", L"subkey", L"valuetype", L"valuename", L"valuedata", L"flags", L"check", L"components"});
+            RegistryEntry r{KV(kv, L"root"), KV(kv, L"subkey"), Lower(KV(kv, L"valuetype")), KV(kv, L"valuename"),
+                            KV(kv, L"valuedata"), KV(kv, L"flags"), KV(kv, L"check"), KV(kv, L"components"), lineNo};
+            p.registry.push_back(r);
+        } else if (section == L"associations") {
+            CheckKeys(kv, lineNo, {L"extension", L"protocol", L"progid", L"description", L"target", L"parameters",
+                                   L"iconfilename", L"check", L"components"});
+            AssocEntry a{KV(kv, L"extension"), KV(kv, L"protocol"), KV(kv, L"progid"), KV(kv, L"description"),
+                         KV(kv, L"target"), KV(kv, L"parameters"), KV(kv, L"iconfilename"), KV(kv, L"check"),
+                         KV(kv, L"components"), lineNo};
+            p.assocs.push_back(a);
         } else if (section == L"shortcuts") {
             CheckKeys(kv, lineNo, {L"name", L"location", L"target", L"filename", L"parameters", L"workingdir",
-                                   L"iconfilename", L"description", L"flags"});
+                                   L"iconfilename", L"description", L"flags", L"check", L"components"});
             ShortcutEntry s;
             s.name = KV(kv, L"name");
             s.location = Lower(KV(kv, L"location"));
@@ -287,12 +317,14 @@ Project LoadProject(const std::wstring& path) {
             s.icon = KV(kv, L"iconfilename");
             s.desc = KV(kv, L"description");
             s.flags = KV(kv, L"flags");
+            s.check = KV(kv, L"check");
+            s.components = KV(kv, L"components");
             s.line = lineNo;
             p.shortcuts.push_back(s);
         } else {
-            CheckKeys(kv, lineNo, {L"filename", L"parameters", L"workingdir", L"description", L"flags"});
+            CheckKeys(kv, lineNo, {L"filename", L"parameters", L"workingdir", L"description", L"flags", L"check", L"components"});
             RunEntry r{KV(kv, L"filename"), KV(kv, L"parameters"), KV(kv, L"workingdir"), KV(kv, L"description"),
-                       KV(kv, L"flags"), lineNo};
+                       KV(kv, L"flags"), KV(kv, L"check"), KV(kv, L"components"), lineNo};
             (section == L"run" ? p.run : p.uninstallRun).push_back(r);
         }
     }
@@ -312,22 +344,45 @@ std::wstring SerializeProject(const Project& p) {
         if (!v.empty()) s += std::wstring(kSetupKeys[i]) + L"=" + v + L"\r\n";
     }
     auto opt = [](const wchar_t* key, const std::wstring& v) { return v.empty() ? std::wstring() : std::wstring(L"; ") + key + L": " + Quote(v); };
+    auto flags = [](const std::wstring& f) { return Trim(f).empty() ? std::wstring() : L"; Flags: " + Trim(f); };
+    auto comps = [&](const std::wstring& c) { return opt(L"Components", Trim(c)); };
+    if (!p.components.empty()) {
+        s += L"\r\n[Components]\r\n";
+        for (auto& c : p.components) s += L"Name: " + Quote(c.name) + opt(L"Description", c.desc) + flags(c.flags) + L"\r\n";
+    }
     s += L"\r\n[Files]\r\n";
-    for (auto& f : p.files)
-        s += L"Source: " + Quote(f.source) + L"; DestDir: " + Quote(f.destDir) + (f.recurse ? L"; Flags: recursesubdirs" : L"") + L"\r\n";
+    for (auto& f : p.files) {
+        std::wstring fl = Trim((f.recurse ? std::wstring(L"recursesubdirs ") : L"") + f.flags);
+        s += L"Source: " + Quote(f.source) + L"; DestDir: " + Quote(f.destDir) + flags(fl) + comps(f.components) +
+             opt(L"Check", f.check) + L"\r\n";
+    }
     s += L"\r\n[Shortcuts]\r\n";
     for (auto& c : p.shortcuts)
         s += L"Name: " + Quote(c.name) + L"; Location: " + c.location + L"; Target: " + Quote(c.target) +
              opt(L"Parameters", c.params) + opt(L"WorkingDir", c.workDir) + opt(L"IconFilename", c.icon) +
-             opt(L"Description", c.desc) + (Trim(c.flags).empty() ? L"" : L"; Flags: " + Trim(c.flags)) + L"\r\n";
+             opt(L"Description", c.desc) + flags(c.flags) + comps(c.components) + opt(L"Check", c.check) + L"\r\n";
     auto runs = [&](const wchar_t* title, const std::vector<RunEntry>& v) {
         s += std::wstring(L"\r\n[") + title + L"]\r\n";
         for (auto& r : v)
             s += L"Filename: " + Quote(r.file) + opt(L"Parameters", r.params) + opt(L"WorkingDir", r.workDir) +
-                 opt(L"Description", r.desc) + (Trim(r.flags).empty() ? L"" : L"; Flags: " + Trim(r.flags)) + L"\r\n";
+                 opt(L"Description", r.desc) + flags(r.flags) + comps(r.components) + opt(L"Check", r.check) + L"\r\n";
     };
     runs(L"Run", p.run);
     runs(L"UninstallRun", p.uninstallRun);
+    if (!p.registry.empty()) {
+        s += L"\r\n[Registry]\r\n";
+        for (auto& r : p.registry)
+            s += L"Root: " + r.root + L"; Subkey: " + Quote(r.subkey) + opt(L"ValueType", r.type) +
+                 (r.name.empty() && r.type.empty() ? L"" : L"; ValueName: " + Quote(r.name)) + opt(L"ValueData", r.data) +
+                 flags(r.flags) + comps(r.components) + opt(L"Check", r.check) + L"\r\n";
+    }
+    if (!p.assocs.empty()) {
+        s += L"\r\n[Associations]\r\n";
+        for (auto& a : p.assocs)
+            s += (a.ext.empty() ? L"Protocol: " + Quote(a.protocol) : L"Extension: " + Quote(a.ext)) + opt(L"ProgId", a.progId) +
+                 opt(L"Description", a.desc) + L"; Target: " + Quote(a.target) + opt(L"Parameters", a.params) +
+                 opt(L"IconFilename", a.icon) + comps(a.components) + opt(L"Check", a.check) + L"\r\n";
+    }
     return s;
 }
 
@@ -364,10 +419,16 @@ void SaveProject(Project& p, const std::wstring& path) {
 // ===========================================================================
 struct FileItem {
     std::wstring src;
-    std::wstring dest;  // relative to {app}, backslash separated
+    std::wstring dest;  // relative to {app}, or "{appdata}\..." etc.; backslash separated
     ULONGLONG size;
     FILETIME mtime;
+    std::wstring flags, check, components;  // from the [Files] entry
 };
+
+// Folders a [Files] DestDir may start with. {tmp} is setup's private temporary
+// folder (deleted when setup exits), for prerequisite installers.
+static const wchar_t* const kDestRoots[] = {L"{app}", L"{tmp}", L"{appdata}", L"{localappdata}", L"{commonappdata}",
+                                            L"{autoappdata}", L"{userdocs}", L"{pf}", L"{pf32}", L"{userpf}", L"{autopf}"};
 
 static bool HasWildcard(const std::wstring& s) { return s.find_first_of(L"*?") != std::wstring::npos; }
 
@@ -398,19 +459,30 @@ static void CollectDir(const std::wstring& dir, const std::wstring& mask, const 
     FindClose(h);
 }
 
+// The destination inside the payload: relative to {app} ("data\sub"), or
+// "{root}\rest" for the other kDestRoots.
 static std::wstring DestRelative(const FileEntry& e) {
     std::wstring dest = e.destDir.empty() ? L"{app}" : e.destDir;
-    if (!IStartsWith(dest, L"{app}"))
-        Fail(L"%s: DestDir must be {app} or a folder inside it", Where(e.line, L"[Files]", e.source).c_str());
-    std::wstring rel = dest.substr(5);
+    std::wstring root;
+    for (auto* r : kDestRoots)
+        if (IStartsWith(dest, r) && (dest.size() == wcslen(r) || dest[wcslen(r)] == L'\\' || dest[wcslen(r)] == L'/')) root = r;
+    if (root.empty())
+        Fail(L"%s: DestDir must start with {app}, {tmp}, {appdata}, {localappdata}, {commonappdata}, {autoappdata}, "
+             L"{userdocs}, {pf}, {pf32}, {userpf} or {autopf}",
+             Where(e.line, L"[Files]", e.source).c_str());
+    std::wstring rel = dest.substr(root.size());
     std::replace(rel.begin(), rel.end(), L'/', L'\\');
     while (!rel.empty() && rel[0] == L'\\') rel.erase(0, 1);
     while (!rel.empty() && rel.back() == L'\\') rel.pop_back();
     for (auto& part : Split(rel, L'\\'))
-        if (part == L".." || part.find(L':') != std::wstring::npos)
+        if (part == L".." || part.find_first_of(L":{}") != std::wstring::npos)
             Fail(L"%s: invalid DestDir", Where(e.line, L"[Files]", e.source).c_str());
-    return rel;
+    if (root == L"{app}") return rel;
+    root = Lower(root);
+    return rel.empty() ? root : root + L"\\" + rel;
 }
+
+static std::wstring DestDisplay(const std::wstring& dest) { return dest[0] == L'{' ? dest : L"{app}\\" + dest; }
 
 static std::vector<FileItem> CollectFiles(const Project& p) {
     std::vector<FileItem> files;
@@ -436,6 +508,15 @@ static std::vector<FileItem> CollectFiles(const Project& p) {
                              ((ULONGLONG)ad.nFileSizeHigh << 32) | ad.nFileSizeLow, ad.ftLastWriteTime});
         }
         if (files.size() == before) Fail(L"%s: no files match \"%s\"", where.c_str(), e.source.c_str());
+        std::wstring comps = e.components;
+        std::replace(comps.begin(), comps.end(), L',', L' ');
+        std::wstring normalized;
+        for (auto& n : Words(comps)) normalized += (normalized.empty() ? L"" : L" ") + Lower(n);
+        for (size_t i = before; i < files.size(); ++i) {
+            files[i].flags = e.flags;
+            files[i].check = e.check;
+            files[i].components = normalized;
+        }
     }
     // Later entries override earlier ones with the same destination.
     std::map<std::wstring, size_t> byDest;
@@ -453,7 +534,7 @@ std::vector<std::wstring> ListInstalledFiles(const Project& p, size_t limit) {
             Project one = p;
             one.files = {e};
             for (auto& f : CollectFiles(one)) {
-                out.push_back(L"{app}\\" + f.dest);
+                out.push_back(DestDisplay(f.dest));
                 if (out.size() >= limit) return out;
             }
         } catch (const BuildError&) {
@@ -704,9 +785,11 @@ static void Octal(char* p, size_t n, ULONGLONG v) {
     p[n - 1] = 0;
 }
 
-static void TarHeader(PayloadWriter& w, const std::string& name, ULONGLONG size, ULONGLONG mtime, char type) {
+static void TarHeader(PayloadWriter& w, const std::string& name, ULONGLONG size, ULONGLONG mtime, char type,
+                      const std::string& linkName = "") {
     char h[512] = {};
     memcpy(h, name.data(), std::min<size_t>(name.size(), 100));
+    memcpy(h + 157, linkName.data(), std::min<size_t>(linkName.size(), 100));
     Octal(h + 100, 8, 0644);
     Octal(h + 108, 8, 0);
     Octal(h + 116, 8, 0);
@@ -732,21 +815,51 @@ static std::string PaxRecord(const std::string& key, const std::string& value) {
     return std::to_string(len) + body;
 }
 
-static void TarAddFile(PayloadWriter& w, const FileItem& f, const BuildCallbacks& cb) {
-    std::wstring dest = f.dest;
-    std::replace(dest.begin(), dest.end(), L'\\', L'/');
-    std::string name = WideToUtf8(dest);
+static std::string TarPath(const std::wstring& dest) {
+    std::wstring d = dest;
+    std::replace(d.begin(), d.end(), L'\\', L'/');
+    return WideToUtf8(d);
+}
+
+static bool IsAscii(const std::string& s) {
+    return std::all_of(s.begin(), s.end(), [](char c) { return (unsigned char)c < 0x80; });
+}
+
+// How a file is stored in the payload. A file whose content is identical to an
+// earlier one is stored as a tar hard-link entry ('1') naming that earlier file
+// (its "target"), so the content is packed once. The installer then creates a
+// hard link to the target, or copies it when `copy` is set (SB.copy) or a link
+// is not possible. Targets carry SB.target so the installer keeps their content
+// even when it does not install them (deselected component, false Check).
+struct PackInfo {
+    const FileItem* linkTo = nullptr;
+    bool copy = false;
+    bool target = false;
+};
+
+static void TarAddFile(PayloadWriter& w, const FileItem& f, const PackInfo& pk, const BuildCallbacks& cb) {
+    std::string name = TarPath(f.dest);
+    std::string link = pk.linkTo ? TarPath(pk.linkTo->dest) : std::string();
+    ULONGLONG size = pk.linkTo ? 0 : f.size;
     ULONGLONG ft = ((ULONGLONG)f.mtime.dwHighDateTime << 32) | f.mtime.dwLowDateTime;
     ULONGLONG mtime = ft > 116444736000000000ull ? (ft - 116444736000000000ull) / 10000000ull : 0;
-    bool ascii = std::all_of(name.begin(), name.end(), [](char c) { return (unsigned char)c < 0x80; });
-    bool bigSize = f.size >= 077777777777ull;
-    if (name.size() > 100 || !ascii || bigSize) {
-        std::string pax;
-        if (name.size() > 100 || !ascii) pax += PaxRecord("path", name);
-        if (bigSize) pax += PaxRecord("size", std::to_string(f.size));
+    bool ascii = IsAscii(name), linkAscii = IsAscii(link);
+    bool bigSize = size >= 077777777777ull;
+    std::string pax;
+    if (name.size() > 100 || !ascii) pax += PaxRecord("path", name);
+    if (link.size() > 100 || !linkAscii) pax += PaxRecord("linkpath", link);
+    if (bigSize) pax += PaxRecord("size", std::to_string(size));
+    if (pk.target) pax += PaxRecord("SB.target", "1");
+    if (pk.linkTo && pk.copy) pax += PaxRecord("SB.copy", "1");
+    if (!pax.empty()) {
         TarHeader(w, "PaxHeader", pax.size(), mtime, 'x');
         w.Write(pax.data(), pax.size());
         TarPad(w);
+    }
+    if (pk.linkTo) {
+        TarHeader(w, ascii && name.size() <= 100 ? name : std::string("file"), 0, mtime, '1',
+                  linkAscii && link.size() <= 100 ? link : std::string("file"));
+        return;
     }
     TarHeader(w, ascii && name.size() <= 100 ? name : std::string("file"), f.size, mtime, '0');
 
@@ -764,6 +877,77 @@ static void TarAddFile(PayloadWriter& w, const FileItem& f, const BuildCallbacks
         left -= got;
     }
     TarPad(w);
+}
+
+static std::string Sha256File(const std::wstring& path, const BuildCallbacks& cb) {
+    BCRYPT_ALG_HANDLE alg = nullptr;
+    BCRYPT_HASH_HANDLE hash = nullptr;
+    if (BCryptOpenAlgorithmProvider(&alg, BCRYPT_SHA256_ALGORITHM, nullptr, 0) != 0) Fail(L"Cannot compute file hashes.");
+    BCryptCreateHash(alg, &hash, nullptr, 0, nullptr, 0, 0);
+    Handle in(CreateFileW(path.c_str(), GENERIC_READ, FILE_SHARE_READ, nullptr, OPEN_EXISTING, FILE_FLAG_SEQUENTIAL_SCAN, nullptr));
+    if (!in.ok()) {
+        BCryptDestroyHash(hash);
+        BCryptCloseAlgorithmProvider(alg, 0);
+        Fail(L"Cannot read \"%s\": %s", path.c_str(), ErrText(GetLastError()).c_str());
+    }
+    std::vector<BYTE> buf(4u << 20);
+    DWORD got = 0;
+    while (ReadFile(in.h, buf.data(), (DWORD)buf.size(), &got, nullptr) && got) {
+        if (cb.cancel && *cb.cancel) break;
+        BCryptHashData(hash, buf.data(), got, 0);
+    }
+    std::string digest(32, '\0');
+    BCryptFinishHash(hash, (PUCHAR)digest.data(), 32, 0);
+    BCryptDestroyHash(hash);
+    BCryptCloseAlgorithmProvider(alg, 0);
+    if (cb.cancel && *cb.cancel) throw BuildError{L"Build cancelled."};
+    return digest;
+}
+
+static std::wstring DestRoot(const std::wstring& dest) {
+    if (dest.empty() || dest[0] != L'{') return L"{app}";
+    size_t close = dest.find(L'}');
+    return Lower(dest.substr(0, close == std::wstring::npos ? dest.size() : close + 1));
+}
+
+// Files that programs commonly write to are copied, never hard-linked: writing
+// to one hard link changes every other one.
+static bool MayHardLink(const FileItem& f) {
+    static const wchar_t* const kWritable[] = {L".ini", L".cfg", L".conf", L".config", L".json", L".xml", L".txt", L".log",
+                                               L".sav", L".save", L".dat", L".db", L".sqlite", L".settings", L".bak", L".tmp"};
+    if (f.size < (64u << 10) || HasFlag(f.flags, L"onlyifdoesntexist") || HasFlag(f.flags, L"uninsneveruninstall")) return false;
+    if (DestRoot(f.dest) == L"{tmp}") return false;
+    size_t dot = f.dest.find_last_of(L".\\");
+    std::wstring ext = dot != std::wstring::npos && f.dest[dot] == L'.' ? Lower(f.dest.substr(dot)) : L"";
+    for (auto* x : kWritable)
+        if (ext == x) return false;
+    return true;
+}
+
+// Finds files with identical content: each later copy links to the first one.
+static std::vector<PackInfo> FindDuplicates(const std::vector<FileItem>& files, bool hardLinks, const BuildCallbacks& cb,
+                                            size_t& dupCount, ULONGLONG& dupBytes) {
+    std::vector<PackInfo> info(files.size());
+    dupCount = 0;
+    dupBytes = 0;
+    std::map<ULONGLONG, std::vector<size_t>> bySize;
+    for (size_t i = 0; i < files.size(); ++i)
+        if (files[i].size) bySize[files[i].size].push_back(i);
+    for (auto& [size, idx] : bySize) {
+        if (idx.size() < 2) continue;
+        std::map<std::string, size_t> first;
+        for (size_t i : idx) {
+            auto [it, isNew] = first.emplace(Sha256File(files[i].src, cb), i);
+            if (isNew) continue;
+            const FileItem& t = files[it->second];
+            info[i].linkTo = &t;
+            info[i].copy = !hardLinks || !MayHardLink(t) || !MayHardLink(files[i]) || DestRoot(t.dest) != DestRoot(files[i].dest);
+            info[it->second].target = true;
+            ++dupCount;
+            dupBytes += size;
+        }
+    }
+    return info;
 }
 
 // ===========================================================================
@@ -1014,9 +1198,27 @@ BuildResult Build(const Project& p, const std::wstring& outputOverride, const Bu
     std::wstring appName = p.Get(L"AppName");
     if (appName.empty()) Fail(L"[Setup] AppName is required");
     std::wstring appVersion = p.Get(L"AppVersion", L"1.0");
-    std::wstring priv = Lower(p.Get(L"PrivilegesRequired", L"lowest"));
-    if (priv != L"lowest" && priv != L"admin") Fail(L"%s: PrivilegesRequired must be \"lowest\" or \"admin\"", at(L"PrivilegesRequired").c_str());
-    bool admin = priv == L"admin";
+    std::wstring scope = InstallScope(p);
+    if (scope.empty()) {
+        if (!p.Get(L"InstallScope").empty())
+            Fail(L"%s: InstallScope must be user, global, preferuser or preferglobal", at(L"InstallScope").c_str());
+        Fail(L"%s: PrivilegesRequired must be \"lowest\" or \"admin\"", at(L"PrivilegesRequired").c_str());
+    }
+    bool admin = scope == L"global";  // the manifest requires elevation only for global-only setups
+    cfg.values[L"Scope"] = scope;
+    std::wstring minVer = p.Get(L"MinVersion");
+    if (!minVer.empty()) {
+        DWORD v[4];
+        if (!ParseVersion(minVer, v)) Fail(L"%s: MinVersion must look like 10.0.19041", at(L"MinVersion").c_str());
+        cfg.values[L"MinVersion"] = minVer;
+    }
+    std::wstring addPath = p.Get(L"AddToPath");
+    if (!addPath.empty()) {
+        for (auto& d : Split(addPath, L';'))
+            if (Trim(d).empty()) Fail(L"%s: AddToPath has an empty folder (separate folders with ;)", at(L"AddToPath").c_str());
+            else if (!IStartsWith(Trim(d), L"{")) Fail(L"%s: AddToPath folders must start with a constant such as {app}", at(L"AddToPath").c_str());
+        cfg.values[L"AddToPath"] = addPath;
+    }
 
     std::wstring comp = Lower(p.Get(L"Compression", L"lzms"));
     DWORD alg;
@@ -1050,17 +1252,20 @@ BuildResult Build(const Project& p, const std::wstring& outputOverride, const Bu
             Fail(L"%s: CustomUISize must look like 720x480 (320x240 to 3840x2160)", at(L"CustomUISize").c_str());
         cfg.values[L"CustomUISize"] = std::to_wstring(uw) + L"x" + std::to_wstring(uh);
     }
-    for (auto* key : {L"Uninstaller", L"CreateUninstallRegKey", L"AllowChangeDir", L"UseCustomUI", L"CustomUIFallback"}) {
+    for (auto* key : {L"Uninstaller", L"CreateUninstallRegKey", L"AllowChangeDir", L"UseCustomUI", L"CustomUIFallback", L"HardLinks"}) {
         std::wstring v = Lower(p.Get(key, L"yes"));
         if (v != L"yes" && v != L"no" && v != L"true" && v != L"false" && v != L"1" && v != L"0")
             Fail(L"%s: %s must be yes or no", at(key).c_str(), key);
     }
+    // Identical files are always packed once; HardLinks=yes also installs the
+    // copies as hard links to one file (see MayHardLink for the exceptions).
+    std::wstring hl = Lower(p.Get(L"HardLinks", L"no"));
+    bool hardLinks = hl == L"yes" || hl == L"true" || hl == L"1";
 
     cfg.values[L"AppName"] = appName;
     cfg.values[L"AppVersion"] = appVersion;
     cfg.values[L"AppPublisher"] = p.Get(L"AppPublisher");
     cfg.values[L"DefaultDirName"] = DefaultDirName(p);
-    cfg.values[L"Admin"] = admin ? L"yes" : L"no";
     cfg.values[L"Uninstaller"] = p.Get(L"Uninstaller", L"yes");
     cfg.values[L"CreateUninstallRegKey"] = p.Get(L"CreateUninstallRegKey", L"yes");
     cfg.values[L"AppId"] = appId;
@@ -1078,22 +1283,138 @@ BuildResult Build(const Project& p, const std::wstring& outputOverride, const Bu
     std::wstring slicePrefix = ParentDir(output) + L"\\" + sliceBase;
     cfg.values[L"SliceBaseName"] = sliceBase;
 
+    // ---- [Components] -------------------------------------------------------
+    std::set<std::wstring> compNames;
+    for (auto c : p.components) {
+        std::wstring w = Where(c.line, L"[Components]", c.name);
+        c.name = Lower(Trim(c.name));
+        if (c.name.empty()) Fail(L"%s: Name is required", w.c_str());
+        if (c.name.find_first_not_of(L"abcdefghijklmnopqrstuvwxyz0123456789_-.") != std::wstring::npos)
+            Fail(L"%s: Name may only contain letters, digits, _ - and . (it is an identifier; use Description for the text)", w.c_str());
+        if (!compNames.insert(c.name).second) Fail(L"%s: component \"%s\" is defined twice", w.c_str(), c.name.c_str());
+        CheckFlags(c.flags, w, {L"fixed", L"unchecked"});
+        if (HasFlag(c.flags, L"fixed") && HasFlag(c.flags, L"unchecked")) Fail(L"%s: a fixed component cannot be unchecked", w.c_str());
+        if (c.desc.empty()) c.desc = c.name;
+        cfg.components.push_back(c);
+    }
+    // "a, b c" -> "a b c", checking that every name is a defined component.
+    auto normComps = [&](const std::wstring& list, const std::wstring& where) {
+        std::wstring out;
+        std::wstring spaced = list;
+        std::replace(spaced.begin(), spaced.end(), L',', L' ');
+        for (auto& n : Words(spaced)) {
+            std::wstring l = Lower(n);
+            if (!compNames.count(l))
+                Fail(L"%s: unknown component \"%s\"%s", where.c_str(), n.c_str(), compNames.empty() ? L" (add it to [Components])" : L"");
+            out += (out.empty() ? L"" : L" ") + l;
+        }
+        return out;
+    };
+
+    // ---- Check: expressions ------------------------------------------------
+    // Validated here with a stand-in for every function; the installer evaluates them.
+    auto validateCheck = [&](const std::wstring& expr, const std::wstring& where) {
+        std::wstring err;
+        int r = EvalCondition(expr, [&](const std::wstring& name, const std::vector<std::wstring>& args, std::wstring& e) {
+            auto regPathOk = [&](const std::wstring& path) {
+                HKEY root; std::wstring sub; REGSAM view;
+                if (path.find(L'{') == std::wstring::npos && !ParseRegPath(path, root, sub, view)) {
+                    e = name + L": the key must start with HKLM\\, HKCU\\ or HKCR\\ (or HKLM32\\, HKCU32\\)";
+                    return false;
+                }
+                return true;
+            };
+            DWORD v[4];
+            if (name.compare(0, 3, L"reg") == 0 && !regPathOk(args[0])) return -1;
+            if (name == L"regdwordatleast" && args[2].find_first_not_of(L"0123456789") != std::wstring::npos &&
+                !(args[2].size() > 2 && IStartsWith(args[2], L"0x"))) { e = L"regdwordatleast: the last argument must be a number"; return -1; }
+            if (name == L"minversion" && !ParseVersion(args[0], v)) { e = L"minversion: use a version like 10.0.22000"; return -1; }
+            if (name == L"fileversionatleast" && !ParseVersion(args[1], v)) { e = L"fileversionatleast: use a version like 14.40"; return -1; }
+            if (name == L"component" && !compNames.count(Lower(args[0]))) { e = L"component: unknown component \"" + args[0] + L"\""; return -1; }
+            return 0;
+        }, err);
+        if (r < 0) Fail(L"%s: Check: %s", where.c_str(), err.c_str());
+    };
+
     // ---- [Run] / [UninstallRun] / [Shortcuts] ------------------------------
     for (auto& r : p.run) {
         std::wstring w = Where(r.line, L"[Run]", r.file);
         if (Trim(r.file).empty()) Fail(L"%s: Filename is required", w.c_str());
         CheckFlags(r.flags, w, {L"postinstall", L"unchecked", L"nowait", L"hidewindow", L"skipifsilent",
                                 L"runascurrentuser", L"runasoriginaluser"});
-        cfg.run.push_back(r);
+        validateCheck(r.check, w);
+        RunEntry e = r;
+        e.components = normComps(r.components, w);
+        cfg.run.push_back(e);
     }
     for (auto& r : p.uninstallRun) {
         std::wstring w = Where(r.line, L"[UninstallRun]", r.file);
         if (Trim(r.file).empty()) Fail(L"%s: Filename is required", w.c_str());
         CheckFlags(r.flags, w, {L"nowait", L"hidewindow"});
-        cfg.uninstallRun.push_back(r);
+        validateCheck(r.check, w);
+        RunEntry e = r;
+        e.components = normComps(r.components, w);  // runs only if the component was installed
+        cfg.uninstallRun.push_back(e);
     }
+
+    // ---- [Registry] ---------------------------------------------------------
+    bool anyMachineWide = false;
+    for (auto r : p.registry) {
+        std::wstring w = Where(r.line, L"[Registry]", r.subkey);
+        std::wstring root = Lower(Trim(r.root));
+        if (root != L"hkcu" && root != L"hklm" && root != L"hka") Fail(L"%s: Root must be HKCU, HKLM or HKA", w.c_str());
+        r.root = root;
+        anyMachineWide |= root == L"hklm";
+        std::replace(r.subkey.begin(), r.subkey.end(), L'/', L'\\');
+        while (!r.subkey.empty() && r.subkey.front() == L'\\') r.subkey.erase(0, 1);
+        while (!r.subkey.empty() && r.subkey.back() == L'\\') r.subkey.pop_back();
+        if (Trim(r.subkey).empty()) Fail(L"%s: Subkey is required", w.c_str());
+        if (r.type.empty()) r.type = r.name.empty() && r.data.empty() ? L"none" : L"string";
+        if (r.type != L"string" && r.type != L"expandsz" && r.type != L"multisz" && r.type != L"dword" && r.type != L"qword" && r.type != L"none")
+            Fail(L"%s: ValueType must be string, expandsz, multisz, dword, qword or none", w.c_str());
+        if ((r.type == L"dword" || r.type == L"qword") && r.data.find(L'{') == std::wstring::npos) {
+            std::wstring d = Trim(r.data);
+            bool hex = IStartsWith(d, L"0x");
+            if (d.empty() || d.find_first_not_of(hex ? L"0123456789abcdefABCDEF" : L"0123456789", hex ? 2 : 0) != std::wstring::npos)
+                Fail(L"%s: ValueData must be a number (decimal or 0x hex) for %s", w.c_str(), r.type.c_str());
+        }
+        CheckFlags(r.flags, w, {L"uninsdeletevalue", L"uninsdeletekey", L"uninsdeletekeyifempty", L"createvalueifdoesntexist"});
+        validateCheck(r.check, w);
+        r.components = normComps(r.components, w);
+        cfg.registry.push_back(r);
+    }
+    if (anyMachineWide && scope == L"user")
+        log(L"Warning: [Registry] writes to HKLM need administrator rights, which this per-user setup does not have; use HKA or InstallScope=global");
+
+    // ---- [Associations] -----------------------------------------------------
+    for (auto a : p.assocs) {
+        std::wstring w = Where(a.line, L"[Associations]", a.ext.empty() ? a.protocol : a.ext);
+        if (a.ext.empty() == a.protocol.empty()) Fail(L"%s: give either Extension or Protocol", w.c_str());
+        if (Trim(a.target).empty()) Fail(L"%s: Target is required", w.c_str());
+        if (!a.ext.empty()) {
+            a.ext = Lower(Trim(a.ext));
+            if (a.ext[0] != L'.') a.ext = L"." + a.ext;
+            if (a.ext.size() < 2 || a.ext.find_first_of(L"\\/:*?\"<>| ", 0) != std::wstring::npos)
+                Fail(L"%s: invalid Extension", w.c_str());
+            if (a.progId.empty()) a.progId = appId + a.ext;  // e.g. "MyApp.myext"
+        } else {
+            a.protocol = Lower(Trim(a.protocol));
+            if (!iswalpha(a.protocol[0]) || a.protocol.find_first_not_of(L"abcdefghijklmnopqrstuvwxyz0123456789+-.") != std::wstring::npos)
+                Fail(L"%s: Protocol must be a URL scheme such as \"myapp\" (letters, digits, + - .)", w.c_str());
+            for (auto* reserved : {L"http", L"https", L"file", L"ftp", L"mailto", L"ms-settings"})
+                if (a.protocol == reserved) Fail(L"%s: the %s protocol belongs to Windows or the browser", w.c_str(), reserved);
+        }
+        if (!a.progId.empty() && a.progId.find_first_of(L"\\/ ") != std::wstring::npos) Fail(L"%s: ProgId cannot contain \\, / or spaces", w.c_str());
+        if (a.desc.empty()) a.desc = a.ext.empty() ? appName : appName + L" file";
+        validateCheck(a.check, w);
+        a.components = normComps(a.components, w);
+        cfg.assocs.push_back(a);
+    }
+
     for (auto s : p.shortcuts) {
         std::wstring w = Where(s.line, L"[Shortcuts]", s.name);
+        validateCheck(s.check, w);
+        s.components = normComps(s.components, w);
         s.location = Lower(s.location);
         CheckFlags(s.flags, w, {L"optional", L"unchecked"});
         if (Trim(s.name).empty() || Trim(s.target).empty()) Fail(L"%s: Name and Target are required", w.c_str());
@@ -1111,15 +1432,61 @@ BuildResult Build(const Project& p, const std::wstring& outputOverride, const Bu
     std::vector<FileItem> files = CollectFiles(p);
     ULONGLONG filesSize = 0;
     for (auto& f : files) filesSize += f.size;
+    // Bytes of all files as installed. The payload is smaller when identical
+    // files are packed once, so setup's disk-space estimate starts from this.
+    cfg.values[L"FilesBytes"] = std::to_wstring(filesSize);
+
+    for (auto& e : p.files) {
+        validateCheck(e.check, Where(e.line, L"[Files]", e.source));
+        normComps(e.components, Where(e.line, L"[Files]", e.source));
+    }
+    std::map<std::wstring, ULONGLONG> compSize;
+    for (auto& f : files) {
+        if (!f.components.empty()) {
+            for (auto& n : Words(f.components)) compSize[n] += f.size;
+        }
+        if (!f.flags.empty() || !Trim(f.check).empty() || !f.components.empty())
+            cfg.fileRules.push_back({f.dest, f.flags, f.check, f.components});
+    }
+    for (auto& c : cfg.components) c.size = std::to_wstring(compSize[c.name]);
+    for (auto& c : cfg.components)
+        if (!compSize[c.name] && !HasFlag(c.flags, L"fixed"))
+            log(L"Note: component \"" + c.name + L"\" has no files");
+
+    // Identical files: packed once, and with HardLinks=yes installed as links.
+    size_t dupCount = 0;
+    ULONGLONG dupBytes = 0;
+    std::vector<PackInfo> pack = FindDuplicates(files, hardLinks, cb, dupCount, dupBytes);
+    if (dupCount)
+        log(std::to_wstring(dupCount) + L" file(s) are identical to other files and are packed once (" + FormatSize(dupBytes) +
+            L")" + (hardLinks ? L"; they are installed as hard links where possible" : L""));
+    {
+        // Hard-link groups, merged by which components their copies belong to,
+        // so setup can tell how much space a component selection really needs.
+        std::map<const FileItem*, std::vector<const FileItem*>> groups;
+        for (size_t i = 0; i < files.size(); ++i)
+            if (pack[i].linkTo && !pack[i].copy) groups[pack[i].linkTo].push_back(&files[i]);
+        std::map<std::wstring, ULONGLONG> bySignature;
+        for (auto& [target, copies] : groups) {
+            std::vector<std::wstring> members = {target->components};
+            for (auto* c : copies) members.push_back(c->components);
+            std::sort(members.begin(), members.end());
+            std::wstring sig;
+            for (auto& m : members) sig += (sig.empty() ? L"" : L"|") + m;
+            bySignature[sig] += target->size;
+        }
+        for (auto& [sig, bytes] : bySignature) cfg.shared.push_back({std::to_wstring(bytes), sig});
+    }
 
     std::set<std::wstring> packaged;
-    for (auto& f : files) packaged.insert(Lower(L"{app}\\" + f.dest));
+    for (auto& f : files) packaged.insert(Lower(DestDisplay(f.dest)));
     auto checkTarget = [&](const std::wstring& t, const wchar_t* what) {
         if (IStartsWith(t, L"{app}\\") && !packaged.count(Lower(t)))
             log(std::wstring(L"Warning: ") + what + L" target \"" + t + L"\" is not one of the installed files");
     };
     for (auto& r : cfg.run) checkTarget(r.file, L"[Run]");
     for (auto& s : cfg.shortcuts) checkTarget(s.target, L"[Shortcuts]");
+    for (auto& a : cfg.assocs) checkTarget(a.target, L"[Associations]");
 
     // ---- Resources --------------------------------------------------------
     std::vector<NewRes> res;
@@ -1268,9 +1635,13 @@ BuildResult Build(const Project& p, const std::wstring& outputOverride, const Bu
         DataSink sink(out.h, tmp.path, (ULONGLONG)end.QuadPart, slicePrefix, sliceSize);
         {
             PayloadWriter w(sink, out.h, tmp.path, alg, total, cb);
-            for (auto& f : files) {
-                log(L"   " + f.dest + L"   " + FormatSize(f.size));
-                TarAddFile(w, f, cb);
+            for (size_t i = 0; i < files.size(); ++i) {
+                auto& f = files[i];
+                if (pack[i].linkTo)
+                    log(L"   " + f.dest + L"   (same as " + pack[i].linkTo->dest + (pack[i].copy ? L", copied)" : L", hard link)"));
+                else
+                    log(L"   " + f.dest + L"   " + FormatSize(f.size));
+                TarAddFile(w, f, pack[i], cb);
             }
             w.Zeros(1024);  // tar end-of-archive marker
             w.Finish();

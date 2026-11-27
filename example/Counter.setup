@@ -7,14 +7,18 @@
 ;  Relative paths are relative to this file. Lines starting with ';' are
 ;  comments. Entry lines use   Name: value; Name: "quoted ""value""";
 ;
-;  Constants usable in DefaultDirName, [Run] and [Shortcuts]:
+;  Constants usable in DefaultDirName, [Run], [Shortcuts], [Registry] and more:
 ;    {app}  install folder       {src}  folder containing setup.exe
-;    {pf} {pf32} {userpf}        {localappdata} {appdata} {commonappdata}
-;    {desktop} {commondesktop} {programs} {commonprograms} {startup}
-;    {commonstartup} {userdocs}  {win} {sys} {tmp}       {{ = literal {
+;    {pf} {pf32} {userpf} {autopf}  {localappdata} {appdata} {commonappdata}
+;    {autoappdata} {desktop} {commondesktop} {programs} {commonprograms}
+;    {startup} {commonstartup} {userdocs} {win} {sys}   {{ = literal {
+;    {tmp}  private temp folder, deleted when setup exits
 ;
-;  Installer command line:  /S  /DIR="path"  /NORUN  /LOG="file"  /?
+;  Installer command line:  /S  /DIR="path"  /NORUN  /LOG="file"  /UPDATE
+;                           /WAITPID=pid  /ALLUSERS  /CURRENTUSER
+;                           /COMPONENTS="a,b"  /?
 ;  Uninstaller:             uninstall.exe [/S]
+;  Full reference: ..\docs\project-file.md
 ; ===========================================================================
 
 [Setup]
@@ -22,10 +26,15 @@ AppName=Counter
 AppVersion=1.0.0
 AppPublisher=Example Software
 AppCopyright=Copyright (c) 2026 Example Software
-; Default: {userpf}\<AppName> for "lowest", {pf}\<AppName> for "admin"
+; Default: {userpf}\<AppName> (user), {pf}\<AppName> (global), {autopf}\<AppName> (prefer...)
 DefaultDirName={userpf}\Counter
-; lowest = per-user install, no UAC prompt;  admin = UAC prompt, all users
-PrivilegesRequired=lowest
+; user = per-user install, no UAC prompt;  global = UAC prompt, all users;
+; preferuser / preferglobal = setup asks, with that choice preselected
+InstallScope=user
+; Lowest Windows version (10.0.22000 = Windows 11)
+;MinVersion=10.0.19041
+; Folders to add to PATH (the user's, or the system's for all-users installs)
+;AddToPath={app}
 OutputFile=Output\CounterSetup.exe
 ; .txt (UTF-8/UTF-16/ANSI) or .rtf
 LicenseFile=LICENSE.txt
@@ -43,7 +52,7 @@ Compression=lzms
 Uninstaller=yes
 ; Lists the app in Settings > Apps (Add or remove programs) via the standard
 ; Uninstall registry key (HKCU for per-user installs, HKLM for admin installs).
-; This is the only registry write; set to "no" for a registry-free install.
+; Set to "no" to skip it.
 CreateUninstallRegKey=yes
 ; Registry key name. Keep it identical across versions so upgrades replace the
 ; existing entry and reuse the previous install folder. Default: AppName.
@@ -58,9 +67,12 @@ AppId=ExampleSoftware.Counter
 AllowChangeDir=yes
 
 [Files]
-; Source may use wildcards in the file name. DestDir must be inside {app}.
-; Flags: recursesubdirs
+; Source may use wildcards in the file name. DestDir: {app}\..., or {appdata},
+; {localappdata}, {commonappdata}, {userdocs}, {tmp} (deleted after setup), ...
+; Flags: recursesubdirs onlyifdoesntexist uninsneveruninstall
+; Check: a condition, e.g. "not fileexists({sys}\foo.dll)" (see docs)
 Source: "app\*"; DestDir: "{app}"; Flags: recursesubdirs
+;Source: "defaults\settings.ini"; DestDir: "{appdata}\Counter"; Flags: onlyifdoesntexist
 
 [Shortcuts]
 ; Location: desktop | startmenu | startup     Flags: optional unchecked
@@ -74,10 +86,23 @@ Name: "Counter"; Location: desktop; Target: "{app}\Counter.exe"; Flags: optional
 ; Flags: postinstall unchecked nowait hidewindow skipifsilent
 ;        runascurrentuser (postinstall: keep admin rights)
 ;        runasoriginaluser (non-postinstall + nowait: drop admin rights)
-;Filename: "{app}\vc_redist.x64.exe"; Parameters: "/install /quiet /norestart"; Description: "Installing runtime..."; Flags: hidewindow
+; A prerequisite: [Files] puts it in {tmp}, and Check runs it only when needed:
+;Filename: "{tmp}\vc_redist.x64.exe"; Parameters: "/install /quiet /norestart"; Description: "Installing runtime..."; Check: "not regdwordatleast(HKLM\SOFTWARE\Microsoft\VisualStudio\14.0\VC\Runtimes\x64, Installed, 1)"
 Filename: "{app}\Counter.exe"; Description: "&Launch Counter"; Flags: postinstall nowait
 Filename: "{app}\README.txt"; Description: "View the &README file"; Flags: postinstall unchecked
 
 [UninstallRun]
 ; Runs (and is waited for) before files are removed.
 ;Filename: "{sys}\taskkill.exe"; Parameters: "/im Counter.exe /f"; Flags: hidewindow
+
+; Optional sections (see ..\docs\project-file.md):
+;[Components]
+;Name: "main"; Description: "Program files"; Flags: fixed
+;Name: "lang-de"; Description: "German language pack"
+;Name: "extras"; Description: "Extra tools"; Flags: unchecked
+;  ...then add  Components: lang-de  to the [Files] entries of that part.
+;[Registry]
+;Root: HKA; Subkey: "Software\Example Software\Counter"; ValueType: string; ValueName: "InstallDir"; ValueData: "{app}"; Flags: uninsdeletekey
+;[Associations]
+;Extension: ".count"; Description: "Counter file"; Target: "{app}\Counter.exe"
+;Protocol: "counter"; Target: "{app}\Counter.exe"

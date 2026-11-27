@@ -188,20 +188,63 @@ inline bool HasFlag(const std::wstring& flags, const wchar_t* flag) {
 // ---------------------------------------------------------------------------
 // Setup configuration (serialized into the CONFIG resource)
 // ---------------------------------------------------------------------------
+// `components` (on entries below) lists component names separated by spaces:
+// the entry applies when any of them is selected. Empty = always.
 struct RunEntry {
-    std::wstring file, params, workDir, desc, flags;
+    std::wstring file, params, workDir, desc, flags, check, components;
     int line = 0;  // project file line (builder diagnostics only)
 };
 
 struct ShortcutEntry {
-    std::wstring name, location, target, params, workDir, icon, desc, flags;
+    std::wstring name, location, target, params, workDir, icon, desc, flags, check, components;
     int line = 0;
+};
+
+// [Registry]: root is HKCU, HKLM or HKA (HKLM for all-users installs, else HKCU).
+struct RegistryEntry {
+    std::wstring root, subkey, type, name, data, flags, check, components;
+    int line = 0;
+};
+
+// [Associations]: a file extension (ext = ".myext") or a URL protocol
+// (protocol = "myapp"), opened with target + params.
+struct AssocEntry {
+    std::wstring ext, protocol, progId, desc, target, params, icon, check, components;
+    int line = 0;
+};
+
+// Per-file options from [Files] (dest is the path inside the payload, e.g.
+// "data\x.txt" or "{appdata}\MyApp\x.txt").
+struct FileRule {
+    std::wstring dest, flags, check, components;
+};
+
+// [Components]: optional or required parts the user can choose.
+// flags: "fixed" (always installed), "unchecked" (off by default).
+// size: bytes of the files that belong to it (filled in by the builder).
+struct ComponentEntry {
+    std::wstring name, desc, flags, size;
+    int line = 0;
+};
+
+// Files installed as hard links to one another (HardLinks=yes), grouped by which
+// components the copies belong to. members: one entry per copy, separated by
+// '|'; each entry is that copy's component list (empty = always installed).
+// size: total bytes of one copy of every file in the group. The files take
+// space once however many of the copies are installed.
+struct SharedEntry {
+    std::wstring size, members;
 };
 
 struct Config {
     std::map<std::wstring, std::wstring> values;
+    std::vector<SharedEntry> shared;
     std::vector<RunEntry> run, uninstallRun;
     std::vector<ShortcutEntry> shortcuts;
+    std::vector<RegistryEntry> registry;
+    std::vector<AssocEntry> assocs;
+    std::vector<FileRule> fileRules;
+    std::vector<ComponentEntry> components;
 
     std::wstring Get(const std::wstring& key, const std::wstring& def = L"") const {
         auto it = values.find(key);
@@ -222,10 +265,16 @@ struct Config {
             s += L'\n';
         };
         for (auto& [k, v] : values) line(L"V", {&k, &v});
-        for (auto& r : run) line(L"R", {&r.file, &r.params, &r.workDir, &r.desc, &r.flags});
-        for (auto& r : uninstallRun) line(L"U", {&r.file, &r.params, &r.workDir, &r.desc, &r.flags});
+        for (auto& r : run) line(L"R", {&r.file, &r.params, &r.workDir, &r.desc, &r.flags, &r.check, &r.components});
+        for (auto& r : uninstallRun) line(L"U", {&r.file, &r.params, &r.workDir, &r.desc, &r.flags, &r.check, &r.components});
         for (auto& c : shortcuts)
-            line(L"S", {&c.name, &c.location, &c.target, &c.params, &c.workDir, &c.icon, &c.desc, &c.flags});
+            line(L"S", {&c.name, &c.location, &c.target, &c.params, &c.workDir, &c.icon, &c.desc, &c.flags, &c.check, &c.components});
+        for (auto& r : registry) line(L"G", {&r.root, &r.subkey, &r.type, &r.name, &r.data, &r.flags, &r.check, &r.components});
+        for (auto& a : assocs)
+            line(L"A", {&a.ext, &a.protocol, &a.progId, &a.desc, &a.target, &a.params, &a.icon, &a.check, &a.components});
+        for (auto& f : fileRules) line(L"X", {&f.dest, &f.flags, &f.check, &f.components});
+        for (auto& c : components) line(L"C", {&c.name, &c.desc, &c.flags, &c.size});
+        for (auto& h : shared) line(L"H", {&h.size, &h.members});
         return s;
     }
 
@@ -233,11 +282,16 @@ struct Config {
         for (auto& ln : Split(text, L'\n')) {
             auto f = Split(ln, kSep);
             if (f.empty()) continue;
-            f.resize(9);
+            f.resize(12);
             if (f[0] == L"V") values[f[1]] = f[2];
-            else if (f[0] == L"R") run.push_back({f[1], f[2], f[3], f[4], f[5]});
-            else if (f[0] == L"U") uninstallRun.push_back({f[1], f[2], f[3], f[4], f[5]});
-            else if (f[0] == L"S") shortcuts.push_back({f[1], f[2], f[3], f[4], f[5], f[6], f[7], f[8]});
+            else if (f[0] == L"R") run.push_back({f[1], f[2], f[3], f[4], f[5], f[6], f[7]});
+            else if (f[0] == L"U") uninstallRun.push_back({f[1], f[2], f[3], f[4], f[5], f[6], f[7]});
+            else if (f[0] == L"S") shortcuts.push_back({f[1], f[2], f[3], f[4], f[5], f[6], f[7], f[8], f[9], f[10]});
+            else if (f[0] == L"G") registry.push_back({f[1], f[2], f[3], f[4], f[5], f[6], f[7], f[8]});
+            else if (f[0] == L"A") assocs.push_back({f[1], f[2], f[3], f[4], f[5], f[6], f[7], f[8], f[9]});
+            else if (f[0] == L"X") fileRules.push_back({f[1], f[2], f[3], f[4]});
+            else if (f[0] == L"C") components.push_back({f[1], f[2], f[3], f[4]});
+            else if (f[0] == L"H") shared.push_back({f[1], f[2]});
         }
     }
 };

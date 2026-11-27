@@ -4,11 +4,12 @@
 // The installer unpacks files, optionally creates .lnk shortcuts and an
 // uninstall.exe + uninstall.dat in the application folder, runs the
 // configured programs and (unless CreateUninstallRegKey=no) registers the
-// app in Settings > Apps via the standard Uninstall registry key. That key is
-// the only registry write.
+// app in Settings > Apps via the standard Uninstall registry key. It also
+// writes the project's [Registry], [Associations] and AddToPath entries.
 //
 // Without a PAYLOAD resource the same executable acts as the uninstaller.
 #include "common.h"
+#include "condition.h"
 #include <commctrl.h>
 #include <richedit.h>
 #include <shellapi.h>
@@ -48,16 +49,18 @@
 using namespace sp;
 using Microsoft::WRL::ComPtr;
 
+static const DWORD kWaitPidTimeoutMs = 60000;  // installer /WAITPID
+static const int kExitNotInstalled = 3;        // installer /UPDATE with nothing installed
 static const int kClientW = 500;
 static const int kClientH = 390;
 static const int kHeaderH = 58;
 static const int kSideW = 164;
 
-enum Page { PG_WELCOME, PG_LICENSE, PG_INFO, PG_DIR, PG_TASKS, PG_READY, PG_INSTALL, PG_FINISH };
+enum Page { PG_WELCOME, PG_LICENSE, PG_INFO, PG_DIR, PG_COMPONENTS, PG_TASKS, PG_READY, PG_INSTALL, PG_FINISH };
 
 enum {
     IDC_BACK = 100, IDC_BROWSE, IDC_DIR, IDC_PROGRESS, IDC_STATUS, IDC_FILE,
-    IDC_LICENSE, IDC_ACCEPT, IDC_DECLINE, IDC_INFO, IDC_MEMO,
+    IDC_LICENSE, IDC_ACCEPT, IDC_DECLINE, IDC_INFO, IDC_MEMO, IDC_COMPONENTS,
     IDC_TASK0 = 200, IDC_RUN0 = 300
 };
 
@@ -72,6 +75,20 @@ struct InstallState {
     std::vector<std::wstring> createdFiles, createdDirs;  // for rollback
     std::vector<std::wstring> installedFiles;              // for uninstall.dat
     std::set<std::wstring> uninstallDirs;                  // for uninstall.dat
+    // Update support: files this setup replaces are moved to backupDir first, so
+    // a failed or cancelled update can put them back (see BackupBeforeWrite).
+    struct Backup { std::wstring original, saved; DWORD attrs; };
+    std::vector<Backup> backups;
+    std::wstring backupDir;
+    std::set<std::wstring> touched;                        // lower-case paths this setup wrote
+    // Files and folders a previous version installed that this one does not;
+    // removed once the update can no longer be rolled back.
+    std::vector<std::wstring> obsoleteFiles, obsoleteDirs;
+    // Lower-case paths of files and shortcuts that belong to components that are
+    // not selected; removed if a previous installation had them.
+    std::set<std::wstring> deselected;
+    std::vector<std::pair<wchar_t, std::wstring>> logEntries;  // uninstall.dat as written
+    bool logDirty = false;                                     // logEntries changed after writing
     std::vector<std::wstring> warnings;
     std::wstring error;
 };
@@ -89,9 +106,15 @@ static struct {
     std::vector<int> pages;
     int pageIdx = 0;
     bool installing = false, success = false, marquee = false;
-    bool silent = false, noRun = false, elevated = false, admin = false;
+    bool silent = false, noRun = false, elevated = false;
+    bool admin = false;  // installing for all users (decided at startup; see ChooseScope)
     std::wstring installDir, appName, appVersion, exePath, exeDir;
-    ULONGLONG requiredBytes = 0;
+    std::wstring tmpDir;  // {tmp}: private temporary folder, created on first use, deleted at exit
+    ULONGLONG requiredBytes = 0, payloadBytes = 0;  // requiredBytes: for the selected components
+    std::map<std::wstring, bool> compSel;  // [Components] name -> selected
+    std::set<std::wstring> compInstalled;  // components the existing installation has
+    HWND comps = nullptr;                  // Select Components list (classic wizard)
+    bool compsLoading = false;
 } g;
 
 static InstallState g_st;
@@ -228,7 +251,18 @@ static std::wstring ConstantValue(const std::wstring& name) {
     wchar_t buf[MAX_PATH];
     if (n == L"app") return g.installDir;
     if (n == L"src") return g.exeDir;
-    if (n == L"tmp") { DWORD l = GetTempPathW(MAX_PATH, buf); std::wstring t(buf, l); if (!t.empty() && t.back() == L'\\') t.pop_back(); return t; }
+    if (n == L"tmp") {
+        if (g.tmpDir.empty()) {
+            DWORD l = GetTempPathW(MAX_PATH, buf);
+            std::wstring t = std::wstring(buf, l) + L"setup-" + std::to_wstring(GetCurrentProcessId()) + L"-" +
+                             std::to_wstring(GetTickCount64() & 0xFFFFFF);
+            if (CreateDirectoryW(t.c_str(), nullptr)) g.tmpDir = t;
+            else { std::wstring u(buf, l); if (!u.empty() && u.back() == L'\\') u.pop_back(); return u; }
+        }
+        return g.tmpDir;
+    }
+    if (n == L"autopf") return KnownFolder(g.admin ? FOLDERID_ProgramFiles : FOLDERID_UserProgramFiles);
+    if (n == L"autoappdata") return KnownFolder(g.admin ? FOLDERID_ProgramData : FOLDERID_RoamingAppData);
     if (n == L"win") { GetWindowsDirectoryW(buf, MAX_PATH); return buf; }
     if (n == L"sys") { GetSystemDirectoryW(buf, MAX_PATH); return buf; }
     if (n == L"pf") return KnownFolder(FOLDERID_ProgramFiles);
@@ -259,6 +293,115 @@ static std::wstring ExpandConstants(const std::wstring& s) {
         i = close;
     }
     return out;
+}
+
+// ---- Components ---------------------------------------------------------------
+static bool ComponentSelected(const std::wstring& name) {
+    auto it = g.compSel.find(Lower(name));
+    return it != g.compSel.end() && it->second;
+}
+
+// True when an entry's Components list is empty or names a selected component.
+static bool ComponentsSelected(const std::wstring& list) {
+    if (Trim(list).empty()) return true;
+    for (auto& n : Words(list))
+        if (ComponentSelected(n)) return true;
+    return false;
+}
+
+// Bytes that hard links save with the current selection: files shared by
+// several installed copies take space once.
+static ULONGLONG SharedSavings() {
+    ULONGLONG saved = 0;
+    for (auto& h : cfg.shared) {
+        size_t n = 0;
+        for (auto& m : Split(h.members, L'|'))
+            if (ComponentsSelected(m)) ++n;
+        if (n > 1) saved += (n - 1) * _wcstoui64(h.size.c_str(), nullptr, 10);
+    }
+    return saved;
+}
+
+// Disk space for the selected components (files without a component always count).
+static void UpdateRequiredBytes() {
+    ULONGLONG skip = SharedSavings();
+    for (auto& c : cfg.components)
+        if (!ComponentSelected(c.name)) skip += _wcstoui64(c.size.c_str(), nullptr, 10);
+    g.requiredBytes = g.payloadBytes > skip ? g.payloadBytes - skip : 0;
+}
+
+static std::wstring ComponentsSummary() {
+    std::wstring s;
+    for (auto& c : cfg.components)
+        if (ComponentSelected(c.name)) s += (s.empty() ? L"" : L", ") + c.name;
+    return s;
+}
+
+// ---- Check: expressions (condition.h) ---------------------------------------
+static bool WindowsVersion(DWORD v[4]) {
+    using RtlGetVersionFn = LONG(WINAPI*)(OSVERSIONINFOW*);
+    auto fn = (RtlGetVersionFn)GetProcAddress(GetModuleHandleW(L"ntdll.dll"), "RtlGetVersion");
+    OSVERSIONINFOW vi = {sizeof(vi)};
+    if (!fn || fn(&vi) != 0) return false;
+    v[0] = vi.dwMajorVersion; v[1] = vi.dwMinorVersion; v[2] = vi.dwBuildNumber; v[3] = 0;
+    return true;
+}
+
+static bool FileVersion(const std::wstring& path, DWORD v[4]) {
+    DWORD h = 0, n = GetFileVersionInfoSizeW(path.c_str(), &h);
+    if (!n) return false;
+    std::vector<BYTE> buf(n);
+    VS_FIXEDFILEINFO* fi = nullptr;
+    UINT len = 0;
+    if (!GetFileVersionInfoW(path.c_str(), 0, n, buf.data()) || !VerQueryValueW(buf.data(), L"\\", (void**)&fi, &len) || !fi)
+        return false;
+    v[0] = HIWORD(fi->dwFileVersionMS); v[1] = LOWORD(fi->dwFileVersionMS);
+    v[2] = HIWORD(fi->dwFileVersionLS); v[3] = LOWORD(fi->dwFileVersionLS);
+    return true;
+}
+
+static bool OpenRegPath(const std::wstring& path, HKEY& k) {
+    HKEY root; std::wstring sub; REGSAM view;
+    if (!ParseRegPath(ExpandConstants(path), root, sub, view)) return false;
+    return RegOpenKeyExW(root, sub.c_str(), 0, KEY_QUERY_VALUE | view, &k) == ERROR_SUCCESS;
+}
+
+static int CheckFunction(const std::wstring& name, const std::vector<std::wstring>& a, std::wstring& err) {
+    if (name == L"fileexists") { DWORD at = GetFileAttributesW(ExpandConstants(a[0]).c_str()); return at != INVALID_FILE_ATTRIBUTES && !(at & FILE_ATTRIBUTE_DIRECTORY); }
+    if (name == L"direxists") return IsDir(ExpandConstants(a[0]));
+    if (name == L"isadmin") return g.elevated;
+    if (name == L"allusers") return g.admin;
+    if (name == L"currentuser") return !g.admin;
+    if (name == L"silent") return g.silent;
+    if (name == L"component") return ComponentSelected(a[0]);
+    if (name == L"minversion" || name == L"fileversionatleast") {
+        DWORD want[4], have[4];
+        if (!ParseVersion(a[name == L"minversion" ? 0 : 1], want)) { err = name + L": invalid version"; return -1; }
+        bool ok = name == L"minversion" ? WindowsVersion(have) : FileVersion(ExpandConstants(a[0]), have);
+        return ok && CompareVersion(have, want) >= 0;
+    }
+    HKEY k;
+    if (!OpenRegPath(a[0], k)) return 0;
+    int r = 1;
+    if (name == L"regvalueexists") {
+        r = RegQueryValueExW(k, a[1].c_str(), nullptr, nullptr, nullptr, nullptr) == ERROR_SUCCESS;
+    } else if (name == L"regdwordatleast") {
+        DWORD v = 0, size = sizeof(v), type = 0;
+        r = RegQueryValueExW(k, a[1].c_str(), nullptr, &type, (BYTE*)&v, &size) == ERROR_SUCCESS && type == REG_DWORD &&
+            v >= wcstoul(a[2].c_str(), nullptr, 0);
+    }
+    RegCloseKey(k);
+    return r;
+}
+
+// True when an entry's Check: expression allows it (empty = always).
+static bool CheckPasses(const std::wstring& expr, const std::wstring& what) {
+    if (Trim(expr).empty()) return true;
+    std::wstring err;
+    int r = EvalCondition(expr, CheckFunction, err);
+    if (r < 0) Log(L"Check failed to evaluate for " + what + L": " + err);
+    else if (!r) Log(L"Skipped (Check is false): " + what);
+    return r == 1;
 }
 
 static std::wstring ShortcutFolder(const std::wstring& location) {
@@ -425,12 +568,13 @@ static void AddUninstallDirs(InstallState& st, std::wstring dir) {
     }
 }
 
-static HANDLE OpenForWrite(const std::wstring& path, std::wstring& err) {
+// disposition OPEN_EXISTING only checks that nothing else is using the file.
+static HANDLE OpenForWrite(const std::wstring& path, std::wstring& err, DWORD disposition = CREATE_ALWAYS) {
     for (;;) {
         DWORD attrs = GetFileAttributesW(path.c_str());
         if (attrs != INVALID_FILE_ATTRIBUTES && (attrs & (FILE_ATTRIBUTE_READONLY | FILE_ATTRIBUTE_HIDDEN | FILE_ATTRIBUTE_SYSTEM)))
             SetFileAttributesW(path.c_str(), FILE_ATTRIBUTE_NORMAL);
-        HANDLE h = CreateFileW(path.c_str(), GENERIC_WRITE, 0, nullptr, CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
+        HANDLE h = CreateFileW(path.c_str(), GENERIC_WRITE, 0, nullptr, disposition, FILE_ATTRIBUTE_NORMAL, nullptr);
         if (h != INVALID_HANDLE_VALUE) return h;
         DWORD e = GetLastError();
         bool inUse = e == ERROR_SHARING_VIOLATION || e == ERROR_LOCK_VIOLATION || e == ERROR_USER_MAPPED_FILE ||
@@ -444,6 +588,80 @@ static HANDLE OpenForWrite(const std::wstring& path, std::wstring& err) {
         err = L"An error occurred while trying to create the file:\n" + path + L"\n\n" + ErrText(e);
         return INVALID_HANDLE_VALUE;
     }
+}
+
+static const wchar_t kBackupPrefix[] = L"_setup_backup.";
+
+// Call before every file this setup writes. The first time a path that already
+// exists is written, the existing file is moved into a hidden backup folder in
+// the install folder (same volume, so this is a rename), from which Rollback
+// restores it. Returns false (with err set) when the file is in use or cannot
+// be moved.
+static bool BackupBeforeWrite(InstallState& st, const std::wstring& path, std::wstring& err) {
+    if (!st.touched.insert(Lower(path)).second) return true;  // already saved, or created by this setup
+    DWORD attrs = GetFileAttributesW(path.c_str());
+    if (attrs == INVALID_FILE_ATTRIBUTES || (attrs & FILE_ATTRIBUTE_DIRECTORY)) return true;
+    // Same in-use check (and Retry prompt) as overwriting it directly.
+    HANDLE h = OpenForWrite(path, err, OPEN_EXISTING);
+    if (h == INVALID_HANDLE_VALUE) return false;
+    CloseHandle(h);
+    if (st.backupDir.empty()) {
+        std::wstring dir = st.dir + L"\\" + kBackupPrefix + std::to_wstring(GetCurrentProcessId());
+        DWORD e;
+        if (!EnsureDir(dir, nullptr, e)) {
+            err = L"Unable to create the folder:\n" + dir + L"\n\n" + ErrText(e);
+            return false;
+        }
+        SetFileAttributesW(dir.c_str(), FILE_ATTRIBUTE_HIDDEN);
+        st.backupDir = dir;
+    }
+    std::wstring saved = st.backupDir + L"\\" + std::to_wstring(st.backups.size());
+    if (!MoveFileExW(path.c_str(), saved.c_str(), MOVEFILE_COPY_ALLOWED | MOVEFILE_REPLACE_EXISTING)) {
+        DWORD e = GetLastError();
+        SetFileAttributesW(path.c_str(), attrs);
+        err = L"An error occurred while trying to replace the existing file:\n" + path + L"\n\n" + ErrText(e);
+        return false;
+    }
+    st.backups.push_back({path, saved, attrs});
+    return true;
+}
+
+// Deletes a file now, or at the next restart if it is still in use.
+static bool DeleteFileOrLater(const std::wstring& path) {
+    SetFileAttributesW(path.c_str(), FILE_ATTRIBUTE_NORMAL);
+    for (int k = 0; k < 5; ++k) {
+        if (DeleteFileW(path.c_str()) || GetLastError() == ERROR_FILE_NOT_FOUND) return true;
+        Sleep(200);
+    }
+    MoveFileExW(path.c_str(), nullptr, MOVEFILE_DELAY_UNTIL_REBOOT);
+    return false;
+}
+
+// Removes backup folders left by setups that crashed or were killed.
+static void RemoveStaleBackups(const std::wstring& dir) {
+    WIN32_FIND_DATAW fd;
+    HANDLE f = FindFirstFileW((dir + L"\\" + kBackupPrefix + L"*").c_str(), &fd);
+    if (f == INVALID_HANDLE_VALUE) return;
+    do {
+        if (!(fd.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY)) continue;
+        DWORD pid = wcstoul(fd.cFileName + wcslen(kBackupPrefix), nullptr, 10);
+        if (HANDLE p = OpenProcess(SYNCHRONIZE, FALSE, pid)) {
+            DWORD alive = WaitForSingleObject(p, 0);
+            CloseHandle(p);
+            if (alive == WAIT_TIMEOUT) continue;
+        }
+        std::wstring sub = dir + L"\\" + fd.cFileName;
+        WIN32_FIND_DATAW fd2;
+        HANDLE f2 = FindFirstFileW((sub + L"\\*").c_str(), &fd2);
+        if (f2 != INVALID_HANDLE_VALUE) {
+            do {
+                if (!(fd2.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY)) DeleteFileOrLater(sub + L"\\" + fd2.cFileName);
+            } while (FindNextFileW(f2, &fd2));
+            FindClose(f2);
+        }
+        if (RemoveDirectoryW(sub.c_str())) Log(L"Removed stale backup folder: " + sub);
+    } while (FindNextFileW(f, &fd));
+    FindClose(f);
 }
 
 class Extractor {
@@ -536,7 +754,10 @@ private:
                     if (!prefix.empty()) name = prefix + "/" + name;
                 }
             }
-            paxPath_.clear(); longName_.clear(); havePaxSize_ = false;
+            std::string linkName = !paxLink_.empty() ? paxLink_ : TarString(h + 157, 100);
+            bool target = paxTarget_, copy = paxCopy_;
+            paxPath_.clear(); longName_.clear(); paxLink_.clear(); havePaxSize_ = false;
+            paxTarget_ = paxCopy_ = false;
 
             std::wstring rel;
             if (!SafeRelativePath(name, rel)) {
@@ -544,40 +765,163 @@ private:
                 return false;
             }
             state_ = SKIP;
-            if (type == '5' && !rel.empty()) {
-                std::wstring full = st_.dir + L"\\" + rel;
-                DWORD e;
-                if (!EnsureDir(full, &st_.createdDirs, e)) {
-                    st_.error = L"Unable to create the folder:\n" + full + L"\n\n" + ErrText(e);
-                    return false;
+            ULONGLONG mtime = TarNumber(h + 136, 12);
+            if (rel.empty()) {
+            } else if (type == '5') {
+                std::wstring full;
+                Dest kind;
+                if (!MapPath(rel, full, kind)) return false;
+                if (!MakeDir(full, kind, true)) return false;
+            } else if (type == '1') {
+                // A file with the same content as an earlier one (its target).
+                std::wstring linkRel;
+                if (!SafeRelativePath(linkName, linkRel) || linkRel.empty()) return Corrupt();
+                auto it = shared_.find(Lower(linkRel));
+                if (it == shared_.end()) return Corrupt();
+                bool write = false;
+                if (!BeginFile(rel, mtime, write, &it->second, copy)) return false;
+            } else if (type == '0' || type == '\0' || type == '7') {
+                bool write = false;
+                if (!BeginFile(rel, mtime, write)) return false;
+                if (write) {
+                    state_ = DATA;
+                    if (target) shared_[Lower(rel)] = {curPath_, false};
+                } else if (target) {
+                    // Not installed here, but later files need its content.
+                    if (!OpenSpare(rel, mtime)) return false;
+                    state_ = DATA;
                 }
-                AddUninstallDirs(st_, full);
-            } else if ((type == '0' || type == '\0' || type == '7') && !rel.empty()) {
-                if (!BeginFile(st_.dir + L"\\" + rel, TarNumber(h + 136, 12))) return false;
-                state_ = DATA;
             }
         }
         if (remaining_ == 0) return FinishEntry();
         return true;
     }
 
-    bool BeginFile(const std::wstring& full, ULONGLONG mtime) {
-        std::wstring parent = ParentDir(full);
-        DWORD e;
-        if (!EnsureDir(parent, &st_.createdDirs, e)) {
-            st_.error = L"Unable to create the folder:\n" + parent + L"\n\n" + ErrText(e);
+    enum class Dest { App, Tmp, Outside };
+
+    // A payload path is relative to {app}, or starts with one of the roots the
+    // builder allows ("{appdata}\MyApp\x.ini").
+    bool MapPath(const std::wstring& rel, std::wstring& full, Dest& kind) {
+        if (rel[0] != L'{') {
+            full = st_.dir + L"\\" + rel;
+            kind = Dest::App;
+            return true;
+        }
+        size_t close = rel.find(L'}');
+        std::wstring root = close == std::wstring::npos ? L"" : Lower(rel.substr(0, close + 1));
+        static const wchar_t* const kRoots[] = {L"{tmp}", L"{appdata}", L"{localappdata}", L"{commonappdata}", L"{autoappdata}",
+                                                L"{userdocs}", L"{pf}", L"{pf32}", L"{userpf}", L"{autopf}"};
+        bool known = false;
+        for (auto* r : kRoots) known |= root == r;
+        std::wstring base = known ? ExpandConstants(root) : L"";
+        if (base.empty() || base.find(L'{') != std::wstring::npos) {
+            st_.error = L"The setup files contain an unknown destination folder: " + rel;
             return false;
         }
-        AddUninstallDirs(st_, parent);
+        std::wstring rest = rel.substr(close + 1);
+        while (!rest.empty() && rest[0] == L'\\') rest.erase(0, 1);
+        full = rest.empty() ? base : base + L"\\" + rest;
+        kind = root == L"{tmp}" ? Dest::Tmp : Dest::Outside;
+        return true;
+    }
+
+    // Creates a folder. Folders setup creates outside {app} are removed by
+    // rollback and (unless the file is never uninstalled) by the uninstaller.
+    bool MakeDir(const std::wstring& dir, Dest kind, bool track) {
+        std::vector<std::wstring> made;
+        DWORD e;
+        if (!EnsureDir(dir, kind == Dest::Tmp ? nullptr : &made, e)) {
+            st_.error = L"Unable to create the folder:\n" + dir + L"\n\n" + ErrText(e);
+            return false;
+        }
+        st_.createdDirs.insert(st_.createdDirs.end(), made.begin(), made.end());
+        if (kind == Dest::App) AddUninstallDirs(st_, dir);
+        else if (kind == Dest::Outside && track) st_.uninstallDirs.insert(made.begin(), made.end());
+        return true;
+    }
+
+    const FileRule* RuleFor(const std::wstring& rel) {
+        if (rules_.empty() && !cfg.fileRules.empty())
+            for (auto& r : cfg.fileRules) rules_[Lower(r.dest)] = &r;
+        auto it = rules_.find(Lower(rel));
+        return it == rules_.end() ? nullptr : it->second;
+    }
+
+    struct Shared;
+    // With `link`, the file gets the content of an earlier file: a hard link to
+    // it, or a copy when `copy` is set or a link is not possible.
+    bool BeginFile(const std::wstring& rel, ULONGLONG mtime, bool& write, Shared* link = nullptr, bool copy = false) {
+        std::wstring full;
+        Dest kind;
+        if (!MapPath(rel, full, kind)) return false;
+        const FileRule* rule = RuleFor(rel);
+        bool keep = rule && HasFlag(rule->flags, L"uninsneveruninstall");
+        if (rule && !ComponentsSelected(rule->components)) {
+            if (kind != Dest::Tmp && !keep) st_.deselected.insert(Lower(full));
+            return true;
+        }
+        if (rule && !CheckPasses(rule->check, full)) {
+            st_.touched.insert(Lower(full));  // not obsolete: a false Check never deletes a previous copy
+            return true;
+        }
+        if (rule && HasFlag(rule->flags, L"onlyifdoesntexist") && Exists(full)) {
+            Log(L"Kept existing file: " + full);
+            st_.touched.insert(Lower(full));
+            if (!keep && kind != Dest::Tmp) st_.installedFiles.push_back(full);
+            return true;
+        }
+        if (!MakeDir(ParentDir(full), kind, !keep)) return false;
         NotifyText(WM_APP_FILE, full);
+        if (kind != Dest::Tmp && !BackupBeforeWrite(st_, full, st_.error)) return false;
         bool existed = Exists(full);
+        if (link) {
+            std::wstring from = link->path;
+            // A spare in {tmp} is copied (a link would keep the temp folder's permissions).
+            bool linked = !copy && !link->spare && CreateHardLinkW(full.c_str(), from.c_str(), nullptr);
+            if (!linked) {
+                if (existed) SetFileAttributesW(full.c_str(), FILE_ATTRIBUTE_NORMAL);
+                if (!CopyFileW(from.c_str(), full.c_str(), FALSE)) {
+                    st_.error = L"An error occurred while trying to create the file:\n" + full + L"\n\n" + ErrText(GetLastError());
+                    return false;
+                }
+                SetFileAttributesW(full.c_str(), FILE_ATTRIBUTE_NORMAL);
+                if (link->spare && !copy && kind != Dest::Tmp) *link = {full, false};  // later copies can link to this one
+            }
+            if (kind != Dest::Tmp) {
+                if (!existed) st_.createdFiles.push_back(full);
+                if (!keep) st_.installedFiles.push_back(full);
+            }
+            Log((linked ? L"Linked: " : L"Copied: ") + full + L" (same as " + from + L")");
+            return true;
+        }
         out_ = OpenForWrite(full, st_.error);
         if (out_ == INVALID_HANDLE_VALUE) return false;
-        if (!existed) st_.createdFiles.push_back(full);
-        st_.installedFiles.push_back(full);
+        if (kind != Dest::Tmp) {
+            if (!existed) st_.createdFiles.push_back(full);
+            if (!keep) st_.installedFiles.push_back(full);
+        }
         curPath_ = full;
         curMtime_ = mtime;
+        write = true;
         Log(L"File: " + full);
+        return true;
+    }
+
+    // Extracts a link target that is not installed into {tmp}, for the files
+    // that share its content.
+    bool OpenSpare(const std::wstring& rel, ULONGLONG mtime) {
+        std::wstring dir = ExpandConstants(L"{tmp}");
+        DWORD e = 0;
+        if (dir.empty() || dir[0] == L'{' || !EnsureDir(dir + L"\\shared", nullptr, e)) {
+            st_.error = L"Unable to create a temporary folder.\n\n" + ErrText(e);
+            return false;
+        }
+        std::wstring path = dir + L"\\shared\\" + std::to_wstring(++spares_);
+        out_ = OpenForWrite(path, st_.error);
+        if (out_ == INVALID_HANDLE_VALUE) return false;
+        curPath_ = path;
+        curMtime_ = mtime;
+        shared_[Lower(rel)] = {path, true};
         return true;
     }
 
@@ -595,9 +939,12 @@ private:
             if (metaType_ == 'L') longName_ = TarString(meta_.data(), meta_.size());
             else if (metaType_ == 'x') {
                 paxPath_ = PaxValue(meta_, "path", found);
+                paxLink_ = PaxValue(meta_, "linkpath", found);
                 std::string sz = PaxValue(meta_, "size", found);
                 havePaxSize_ = found;
                 paxSize_ = found ? _strtoui64(sz.c_str(), nullptr, 10) : 0;
+                paxTarget_ = PaxValue(meta_, "SB.target", found) == "1";
+                paxCopy_ = PaxValue(meta_, "SB.copy", found) == "1";
             }
         }
         state_ = pad_ ? PAD : HEADER;
@@ -609,11 +956,17 @@ private:
     BYTE hdr_[512];
     size_t hdrFill_ = 0;
     ULONGLONG remaining_ = 0, pad_ = 0;
-    std::string meta_, longName_, paxPath_;
+    std::string meta_, longName_, paxPath_, paxLink_;
     char metaType_ = 0;
     ULONGLONG paxSize_ = 0;
-    bool havePaxSize_ = false;
+    bool havePaxSize_ = false, paxTarget_ = false, paxCopy_ = false;
+    // Where the content of each link target (by lower-case payload path) is on
+    // disk: the installed file, or a spare copy in {tmp} when it was not installed.
+    struct Shared { std::wstring path; bool spare; };
+    std::map<std::wstring, Shared> shared_;
+    int spares_ = 0;
     HANDLE out_ = INVALID_HANDLE_VALUE;
+    std::map<std::wstring, const FileRule*> rules_;
     std::wstring curPath_;
     ULONGLONG curMtime_ = 0;
 };
@@ -904,6 +1257,8 @@ static void ReadUninstallLog(const std::wstring& path, std::vector<std::pair<wch
     }
 }
 
+static bool WriteUninstallLog(const std::wstring& dat, const std::vector<std::pair<wchar_t, std::wstring>>& entries, std::wstring& err);
+
 static bool WriteUninstaller(InstallState& st) {
     NotifyText(WM_APP_STATUS, L"Creating uninstaller...");
     std::wstring exe = st.dir + L"\\uninstall.exe", dat = st.dir + L"\\uninstall.dat";
@@ -916,6 +1271,7 @@ static bool WriteUninstaller(InstallState& st) {
         st.error = L"The uninstaller is missing from the setup files.";
         return false;
     }
+    if (!BackupBeforeWrite(st, exe, st.error)) return false;
     bool existed = Exists(exe);
     HANDLE uh = OpenForWrite(exe, st.error);
     if (uh == INVALID_HANDLE_VALUE) return false;
@@ -931,28 +1287,355 @@ static bool WriteUninstaller(InstallState& st) {
     }
 
     // Merge with any previous log so re-installs/upgrades are fully removable.
-    std::vector<std::pair<wchar_t, std::wstring>> entries;
-    ReadUninstallLog(dat, entries);
+    // Entries of a previous version that this one no longer installs are noted
+    // as obsolete; RemoveObsolete deletes them after the point of no return.
+    std::vector<std::pair<wchar_t, std::wstring>> old, entries;
+    ReadUninstallLog(dat, old);
+    std::set<std::wstring> handledNow = st.touched, dirsNow;  // every path this setup wrote or deliberately kept
+    handledNow.insert(Lower(dat));
+    for (auto& d : st.uninstallDirs) dirsNow.insert(Lower(d));
+    std::wstring inside = Lower(st.dir) + L"\\";
+    // Shortcuts this version still defines, wherever they could be created. A
+    // shortcut of a previous version is obsolete only if it is not among them
+    // (one the user chose not to create this time is left alone).
+    std::set<std::wstring> definedLinks;
+    for (auto& sc : cfg.shortcuts) {
+        std::wstring folder = ShortcutFolder(sc.location);
+        if (!folder.empty()) definedLinks.insert(Lower(folder + L"\\" + ExpandConstants(sc.name) + L".lnk"));
+    }
+    std::vector<std::wstring> linkRoots;
+    for (REFKNOWNFOLDERID id : {FOLDERID_Programs, FOLDERID_CommonPrograms, FOLDERID_Desktop, FOLDERID_PublicDesktop,
+                                FOLDERID_Startup, FOLDERID_CommonStartup}) {
+        std::wstring r = KnownFolder(id);
+        if (!r.empty()) linkRoots.push_back(Lower(r) + L"\\");
+    }
+    auto oldShortcut = [&](const std::wstring& lp) {
+        if (lp.size() < 4 || lp.compare(lp.size() - 4, 4, L".lnk") != 0 || definedLinks.count(lp)) return false;
+        for (auto& r : linkRoots)
+            if (lp.compare(0, r.size(), r) == 0) return true;
+        return false;
+    };
+    for (auto& [t, p] : old) {
+        if (t == L'M' || t == L'C') continue;  // install scope and components: replaced below
+        entries.push_back({t, p});
+        std::wstring lp = Lower(p);
+        bool inApp = lp.compare(0, inside.size(), inside) == 0;
+        // Files: inside the install folder, of a deselected component, or shortcuts
+        // the project no longer has.
+        if (t == L'F' && !handledNow.count(lp) && (inApp || st.deselected.count(lp) || oldShortcut(lp))) st.obsoleteFiles.push_back(p);
+        // Folders setup created: removed only if they have become empty.
+        else if (t == L'D' && !dirsNow.count(lp)) st.obsoleteDirs.push_back(p);
+    }
+    entries.insert(entries.begin(), {L'M', g.admin ? L"global" : L"user"});  // read by the uninstaller (elevation)
+    // The component selection, so updates and the uninstaller know what is installed.
+    for (auto& c : cfg.components)
+        entries.insert(entries.begin() + 1, {L'C', c.name + L"\x1F" + (ComponentSelected(c.name) ? L"1" : L"0")});
     for (auto& f : st.installedFiles) entries.push_back({L'F', f});
     for (auto& d : st.uninstallDirs) entries.push_back({L'D', d});
     entries.push_back({L'F', dat});
     if (RegisterInAppsList()) entries.push_back({L'R', UninstallKeyName()});
     std::set<std::wstring> seen;
-    std::wstring text = L"\xFEFF";
-    for (auto& [t, p] : entries) {
-        if (!seen.insert(std::wstring(1, t) + Lower(p)).second) continue;
-        text += t; text += L'\t'; text += p; text += L"\r\n";
-    }
+    st.logEntries.clear();
+    for (auto& e : entries)
+        if (seen.insert(std::wstring(1, e.first) + Lower(e.second)).second) st.logEntries.push_back(e);
+
+    if (!BackupBeforeWrite(st, dat, st.error)) return false;
     bool datExisted = Exists(dat);
-    HANDLE h = OpenForWrite(dat, st.error);
-    if (h == INVALID_HANDLE_VALUE) return false;
+    if (!WriteUninstallLog(dat, st.logEntries, st.error)) return false;
     if (!datExisted) st.createdFiles.push_back(dat);
+    Log(L"Uninstaller: " + exe);
+    return true;
+}
+
+static bool WriteUninstallLog(const std::wstring& dat, const std::vector<std::pair<wchar_t, std::wstring>>& entries, std::wstring& err) {
+    std::wstring text = L"\xFEFF";
+    for (auto& [t, p] : entries) { text += t; text += L'\t'; text += p; text += L"\r\n"; }
+    HANDLE h = OpenForWrite(dat, err);
+    if (h == INVALID_HANDLE_VALUE) return false;
     DWORD w;
     BOOL ok = WriteFile(h, text.data(), (DWORD)(text.size() * sizeof(wchar_t)), &w, nullptr);
     CloseHandle(h);
-    if (!ok) { st.error = L"Unable to write " + dat; return false; }
-    Log(L"Uninstaller: " + exe);
+    if (!ok) { err = L"Unable to write " + dat; return false; }
     return true;
+}
+
+// After the point of no return: the backups are no longer needed, and files of
+// the previous version that this one does not install are removed.
+static void FinishUpdate(InstallState& st) {
+    if (!st.backups.empty()) {
+        for (auto& b : st.backups) DeleteFileOrLater(b.saved);
+        if (!RemoveDirectoryW(st.backupDir.c_str())) MoveFileExW(st.backupDir.c_str(), nullptr, MOVEFILE_DELAY_UNTIL_REBOOT);
+        Log(L"Replaced " + std::to_wstring(st.backups.size()) + L" existing file(s); backups removed");
+    }
+    if (st.obsoleteFiles.empty() && st.obsoleteDirs.empty()) return;
+    std::set<std::wstring> gone;
+    for (auto& f : st.obsoleteFiles) {
+        if (!Exists(f)) { gone.insert(L"F" + Lower(f)); continue; }
+        SetFileAttributesW(f.c_str(), FILE_ATTRIBUTE_NORMAL);
+        if (DeleteFileW(f.c_str())) {
+            gone.insert(L"F" + Lower(f));
+            Log(L"Removed obsolete file: " + f);
+        } else {
+            Log(L"Could not remove obsolete file (" + ErrText(GetLastError()) + L"): " + f);  // stays in uninstall.dat
+        }
+    }
+    std::sort(st.obsoleteDirs.begin(), st.obsoleteDirs.end(), [](const std::wstring& x, const std::wstring& y) { return x.size() > y.size(); });
+    for (auto& d : st.obsoleteDirs) {
+        if (!IsDir(d)) { gone.insert(L"D" + Lower(d)); continue; }
+        if (!DirHasEntries(d) && RemoveDirectoryW(d.c_str())) {  // only when empty
+            gone.insert(L"D" + Lower(d));
+            Log(L"Removed obsolete folder: " + d);
+        }
+    }
+    if (gone.empty() || st.logEntries.empty()) return;
+    std::vector<std::pair<wchar_t, std::wstring>> keep;
+    for (auto& e : st.logEntries)
+        if (!gone.count(std::wstring(1, e.first) + Lower(e.second))) keep.push_back(e);
+    st.logEntries = keep;
+    st.logDirty = true;  // written by DoInstall together with the system changes
+}
+
+// ===========================================================================
+// Registry, file associations and PATH (after the point of no return)
+// ===========================================================================
+// Each change is recorded in uninstall.dat so the uninstaller can undo it:
+//   K  delete the key tree            E  delete the key if it is empty
+//   V  delete a value (key \x1F name) O  delete the key tree if it still opens {app}
+//   A  delete the default value of an extension key if it is still our ProgId
+//   N  remove a folder from PATH (root \x1F folder)
+static void AddLog(InstallState& st, wchar_t type, const std::wstring& path) {
+    for (auto& e : st.logEntries)
+        if (e.first == type && IEquals(e.second, path)) return;
+    st.logEntries.push_back({type, path});
+    st.logDirty = true;
+}
+
+static std::wstring RootName(HKEY root) { return root == HKEY_LOCAL_MACHINE ? L"HKLM" : L"HKCU"; }
+
+static bool SetRegValue(HKEY k, const std::wstring& name, DWORD type, const std::wstring& data, std::wstring& err) {
+    LSTATUS s;
+    if (type == REG_DWORD) {
+        DWORD v = (DWORD)wcstoul(Trim(data).c_str(), nullptr, 0);
+        s = RegSetValueExW(k, name.c_str(), 0, REG_DWORD, (const BYTE*)&v, sizeof(v));
+    } else if (type == REG_QWORD) {
+        ULONGLONG v = _wcstoui64(Trim(data).c_str(), nullptr, 0);
+        s = RegSetValueExW(k, name.c_str(), 0, REG_QWORD, (const BYTE*)&v, sizeof(v));
+    } else if (type == REG_MULTI_SZ) {
+        std::wstring m;
+        for (auto& part : Split(data, L'\x1E')) { m += part; m += L'\0'; }
+        m += L'\0';
+        s = RegSetValueExW(k, name.c_str(), 0, REG_MULTI_SZ, (const BYTE*)m.data(), (DWORD)(m.size() * sizeof(wchar_t)));
+    } else if (type == REG_NONE) {
+        s = RegSetValueExW(k, name.c_str(), 0, REG_NONE, nullptr, 0);
+    } else {
+        s = RegSetValueExW(k, name.c_str(), 0, type, (const BYTE*)data.c_str(), (DWORD)((data.size() + 1) * sizeof(wchar_t)));
+    }
+    if (s != ERROR_SUCCESS) err = ErrText((DWORD)s);
+    return s == ERROR_SUCCESS;
+}
+
+using LogRecords = std::vector<std::pair<wchar_t, std::wstring>>;
+static void UndoSystemChanges(const LogRecords& entries);
+
+// The uninstall.dat records an entry produces (see ApplyRegistry / ApplyAssociations).
+static LogRecords RegRecords(const RegistryEntry& r) {
+    HKEY root = r.root == L"hklm" || (r.root == L"hka" && g.admin) ? HKEY_LOCAL_MACHINE : HKEY_CURRENT_USER;
+    std::wstring where = RootName(root) + L"\\" + ExpandConstants(r.subkey);
+    LogRecords out;
+    if (HasFlag(r.flags, L"uninsdeletekey")) out.push_back({L'K', where});
+    else if (HasFlag(r.flags, L"uninsdeletekeyifempty")) out.push_back({L'E', where});
+    if (HasFlag(r.flags, L"uninsdeletevalue")) out.push_back({L'V', where + L"\x1F" + ExpandConstants(r.name)});
+    return out;
+}
+
+static LogRecords AssocRecords(const AssocEntry& a) {
+    std::wstring rn = RootName(g.admin ? HKEY_LOCAL_MACHINE : HKEY_CURRENT_USER) + L"\\Software\\Classes\\";
+    LogRecords out = {{L'O', rn + (a.ext.empty() ? a.protocol : a.progId)}};
+    if (!a.ext.empty()) {
+        out.push_back({L'V', rn + a.ext + L"\\OpenWithProgids\x1F" + a.progId});
+        out.push_back({L'A', rn + a.ext + L"\x1F" + a.progId});
+        out.push_back({L'E', rn + a.ext + L"\\OpenWithProgids"});
+        out.push_back({L'E', rn + a.ext});
+    }
+    return out;
+}
+
+// Undoes the registry entries and associations of components that a previous
+// installation had but that are not selected now. Records that a selected
+// entry also produces are left alone.
+static void RemoveDeselected(InstallState& st) {
+    auto key = [](const std::pair<wchar_t, std::wstring>& r) { return std::wstring(1, r.first) + Lower(r.second); };
+    std::set<std::wstring> keep, drop;
+    for (auto& r : cfg.registry)
+        for (auto& rec : RegRecords(r)) (ComponentsSelected(r.components) ? keep : drop).insert(key(rec));
+    for (auto& a : cfg.assocs)
+        for (auto& rec : AssocRecords(a)) (ComponentsSelected(a.components) ? keep : drop).insert(key(rec));
+    if (drop.empty()) return;
+    LogRecords undo, rest;
+    for (auto& e : st.logEntries) {
+        bool remove = drop.count(key(e)) && !keep.count(key(e));
+        (remove ? undo : rest).push_back(e);
+    }
+    if (undo.empty()) return;
+    Log(L"Removing " + std::to_wstring(undo.size()) + L" registry change(s) of deselected components");
+    UndoSystemChanges(undo);
+    st.logEntries = rest;
+    st.logDirty = true;
+}
+
+static void ApplyRegistry(InstallState& st) {
+    for (auto& r : cfg.registry) {
+        if (!ComponentsSelected(r.components)) continue;
+        HKEY root = r.root == L"hklm" || (r.root == L"hka" && g.admin) ? HKEY_LOCAL_MACHINE : HKEY_CURRENT_USER;
+        std::wstring sub = ExpandConstants(r.subkey);
+        std::wstring where = RootName(root) + L"\\" + sub;
+        if (!CheckPasses(r.check, where)) continue;
+        HKEY k;
+        LSTATUS s = RegCreateKeyExW(root, sub.c_str(), 0, nullptr, 0, KEY_READ | KEY_WRITE | KEY_WOW64_64KEY, nullptr, &k, nullptr);
+        if (s != ERROR_SUCCESS) {
+            st.warnings.push_back(L"Unable to create the registry key " + where + L":\n" + ErrText((DWORD)s));
+            continue;
+        }
+        std::wstring name = ExpandConstants(r.name), err;
+        bool write = r.type != L"none" || !r.name.empty();
+        if (write && HasFlag(r.flags, L"createvalueifdoesntexist") &&
+            RegQueryValueExW(k, name.c_str(), nullptr, nullptr, nullptr, nullptr) == ERROR_SUCCESS)
+            write = false;
+        if (write) {
+            DWORD type = r.type == L"expandsz" ? REG_EXPAND_SZ : r.type == L"multisz" ? REG_MULTI_SZ : r.type == L"dword" ? REG_DWORD
+                       : r.type == L"qword" ? REG_QWORD : r.type == L"none" ? REG_NONE : REG_SZ;
+            std::wstring data = r.data;
+            if (type == REG_MULTI_SZ) {  // "{break}" separates the strings
+                for (size_t p; (p = Lower(data).find(L"{break}")) != std::wstring::npos;) data.replace(p, 7, L"\x1E");
+            }
+            data = ExpandConstants(data);
+            if (SetRegValue(k, name, type, data, err)) Log(L"Registry: " + where + L"\\" + (name.empty() ? L"(Default)" : name));
+            else st.warnings.push_back(L"Unable to write the registry value " + where + L"\\" + name + L":\n" + err);
+        }
+        RegCloseKey(k);
+        if (HasFlag(r.flags, L"uninsdeletekey")) AddLog(st, L'K', where);
+        else if (HasFlag(r.flags, L"uninsdeletekeyifempty")) AddLog(st, L'E', where);
+        if (HasFlag(r.flags, L"uninsdeletevalue")) AddLog(st, L'V', where + L"\x1F" + name);
+    }
+}
+
+static bool SetDefault(HKEY root, const std::wstring& sub, const std::wstring& name, const std::wstring& value) {
+    HKEY k;
+    if (RegCreateKeyExW(root, sub.c_str(), 0, nullptr, 0, KEY_WRITE | KEY_WOW64_64KEY, nullptr, &k, nullptr) != ERROR_SUCCESS) return false;
+    std::wstring err;
+    bool ok = SetRegValue(k, name, REG_SZ, value, err);
+    RegCloseKey(k);
+    return ok;
+}
+
+static void ApplyAssociations(InstallState& st) {
+    if (cfg.assocs.empty()) return;
+    HKEY root = g.admin ? HKEY_LOCAL_MACHINE : HKEY_CURRENT_USER;
+    std::wstring classes = L"Software\\Classes\\", rn = RootName(root) + L"\\";
+    for (auto& a : cfg.assocs) {
+        std::wstring target = ExpandConstants(a.target);
+        std::wstring params = a.params.empty() ? L"\"%1\"" : ExpandConstants(a.params);
+        std::wstring command = L"\"" + target + L"\" " + params;
+        std::wstring icon = a.icon.empty() ? target + L",0" : ExpandConstants(a.icon);
+        std::wstring desc = ExpandConstants(a.desc);
+        std::wstring name = a.ext.empty() ? a.protocol + L":" : a.ext;
+        if (!ComponentsSelected(a.components) || !CheckPasses(a.check, name)) continue;
+        // The class key: a ProgId for extensions, the scheme itself for protocols.
+        std::wstring cls = classes + (a.ext.empty() ? a.protocol : a.progId);
+        bool ok = SetDefault(root, cls, L"", a.ext.empty() ? L"URL:" + desc : desc) &&
+                  SetDefault(root, cls + L"\\DefaultIcon", L"", icon) &&
+                  SetDefault(root, cls + L"\\shell\\open\\command", L"", command);
+        if (ok && !a.ext.empty()) SetDefault(root, cls, L"FriendlyTypeName", desc);
+        if (ok && a.ext.empty()) SetDefault(root, cls, L"URL Protocol", L"");
+        if (!ok) {
+            st.warnings.push_back(L"Unable to register " + name + L" (" + rn + cls + L")");
+            continue;
+        }
+        AddLog(st, L'O', rn + cls);
+        if (!a.ext.empty()) {
+            // Offer the app in "Open with", and make it the default only if nothing else is.
+            std::wstring ext = classes + a.ext;
+            HKEY k;
+            if (RegCreateKeyExW(root, (ext + L"\\OpenWithProgids").c_str(), 0, nullptr, 0, KEY_WRITE | KEY_WOW64_64KEY, nullptr, &k, nullptr) == ERROR_SUCCESS) {
+                RegSetValueExW(k, a.progId.c_str(), 0, REG_NONE, nullptr, 0);
+                RegCloseKey(k);
+            }
+            AddLog(st, L'V', rn + ext + L"\\OpenWithProgids\x1F" + a.progId);
+            std::wstring cur = ReadRegString(root, ext, nullptr);
+            if (cur.empty() || IEquals(cur, a.progId)) {
+                SetDefault(root, ext, L"", a.progId);
+                AddLog(st, L'A', rn + ext + L"\x1F" + a.progId);
+            }
+            AddLog(st, L'E', rn + ext + L"\\OpenWithProgids");
+            AddLog(st, L'E', rn + ext);
+        }
+        Log(L"Registered " + name + L" -> " + command);
+    }
+    SHChangeNotify(SHCNE_ASSOCCHANGED, SHCNF_IDLIST, nullptr, nullptr);
+}
+
+static const wchar_t kEnvUser[] = L"Environment";
+static const wchar_t kEnvMachine[] = L"SYSTEM\\CurrentControlSet\\Control\\Session Manager\\Environment";
+
+static std::wstring NormPathDir(std::wstring d) {
+    wchar_t buf[4096];
+    if (ExpandEnvironmentStringsW(d.c_str(), buf, ARRAYSIZE(buf))) d = buf;
+    d = Trim(d);
+    while (d.size() > 3 && (d.back() == L'\\' || d.back() == L'/')) d.pop_back();
+    return Lower(d);
+}
+
+// Adds (add=true) or removes a folder in the user's or the machine's PATH.
+static bool ChangePath(HKEY root, const std::wstring& dir, bool add) {
+    const wchar_t* sub = root == HKEY_LOCAL_MACHINE ? kEnvMachine : kEnvUser;
+    HKEY k;
+    if (RegOpenKeyExW(root, sub, 0, KEY_READ | KEY_WRITE | KEY_WOW64_64KEY, &k) != ERROR_SUCCESS) return false;
+    DWORD type = REG_EXPAND_SZ, size = 0;
+    std::wstring cur;
+    if (RegQueryValueExW(k, L"Path", nullptr, &type, nullptr, &size) == ERROR_SUCCESS && size) {
+        cur.resize(size / sizeof(wchar_t));
+        RegQueryValueExW(k, L"Path", nullptr, &type, (BYTE*)cur.data(), &size);
+        while (!cur.empty() && cur.back() == L'\0') cur.pop_back();
+    }
+    if (type != REG_SZ && type != REG_EXPAND_SZ) type = REG_EXPAND_SZ;
+    std::wstring want = NormPathDir(dir), out;
+    bool present = false, changed = false;
+    for (auto& part : Split(cur, L';')) {
+        if (Trim(part).empty()) continue;
+        bool same = NormPathDir(part) == want;
+        present |= same;
+        if (same && !add) { changed = true; continue; }
+        out += (out.empty() ? L"" : L";") + part;
+    }
+    if (add && !present) {
+        out += (out.empty() ? L"" : L";") + dir;
+        changed = true;
+    }
+    bool ok = true;
+    if (changed)
+        ok = RegSetValueExW(k, L"Path", 0, type, (const BYTE*)out.c_str(), (DWORD)((out.size() + 1) * sizeof(wchar_t))) == ERROR_SUCCESS;
+    RegCloseKey(k);
+    if (changed && ok) {
+        DWORD_PTR r;
+        SendMessageTimeoutW(HWND_BROADCAST, WM_SETTINGCHANGE, 0, (LPARAM)L"Environment", SMTO_ABORTIFHUNG, 3000, &r);
+    }
+    return ok;
+}
+
+static void ApplyPath(InstallState& st) {
+    std::wstring list = cfg.Get(L"AddToPath");
+    if (list.empty()) return;
+    HKEY root = g.admin ? HKEY_LOCAL_MACHINE : HKEY_CURRENT_USER;
+    for (auto& d : Split(list, L';')) {
+        std::wstring dir = ExpandConstants(Trim(d));
+        if (dir.empty()) continue;
+        if (ChangePath(root, dir, true)) {
+            Log(L"Added to " + std::wstring(g.admin ? L"the system" : L"the user") + L" PATH: " + dir);
+            AddLog(st, L'N', RootName(root) + L"\x1F" + dir);
+        } else {
+            st.warnings.push_back(L"Unable to add " + dir + L" to the PATH");
+        }
+    }
 }
 
 // ===========================================================================
@@ -969,18 +1652,24 @@ static int DoInstall(InstallState& st) {
         return RESULT_FAILED;
     }
     AddUninstallDirs(st, st.dir);
+    RemoveStaleBackups(st.dir);
 
     int r = ExtractPayload(st);
     if (r != RESULT_OK) return r;
 
     for (size_t i = 0; i < cfg.shortcuts.size(); ++i) {
         if (g_cancel) return RESULT_CANCELLED;
-        if (i >= st.shortcutSelected.size() || !st.shortcutSelected[i]) continue;
         const ShortcutEntry& s = cfg.shortcuts[i];
-        NotifyText(WM_APP_STATUS, L"Creating shortcuts...");
         std::wstring folder = ShortcutFolder(s.location);
         if (folder.empty()) { st.warnings.push_back(L"Unknown shortcut location: " + s.location); continue; }
         std::wstring lnk = folder + L"\\" + ExpandConstants(s.name) + L".lnk";
+        if (!ComponentsSelected(s.components)) {  // removed if an earlier installation created it
+            st.deselected.insert(Lower(lnk));
+            continue;
+        }
+        if (i >= st.shortcutSelected.size() || !st.shortcutSelected[i]) continue;
+        if (!CheckPasses(s.check, L"shortcut " + s.name)) continue;
+        NotifyText(WM_APP_STATUS, L"Creating shortcuts...");
         NotifyText(WM_APP_FILE, lnk);
         std::vector<std::wstring> made;
         if (!EnsureDir(ParentDir(lnk), &made, e)) {
@@ -989,6 +1678,11 @@ static int DoInstall(InstallState& st) {
         }
         st.createdDirs.insert(st.createdDirs.end(), made.begin(), made.end());
         st.uninstallDirs.insert(made.begin(), made.end());
+        std::wstring berr;
+        if (!BackupBeforeWrite(st, lnk, berr)) {
+            st.warnings.push_back(L"Unable to replace the shortcut " + lnk);
+            continue;
+        }
         bool existed = Exists(lnk);
         HRESULT hr = CreateLink(lnk, s);
         if (FAILED(hr)) {
@@ -1006,6 +1700,17 @@ static int DoInstall(InstallState& st) {
     // Point of no return: programs may now change the system, so no rollback.
     g_noReturn = true;
     if (g.wnd) PostMessageW(g.wnd, WM_APP_NORETURN, 0, 0);
+    FinishUpdate(st);
+    NotifyText(WM_APP_STATUS, L"Registering...");
+    NotifyText(WM_APP_FILE, L"");
+    RemoveDeselected(st);
+    ApplyRegistry(st);
+    ApplyAssociations(st);
+    ApplyPath(st);
+    if (st.logDirty && cfg.GetBool(L"Uninstaller", true)) {
+        std::wstring err;
+        if (!WriteUninstallLog(st.dir + L"\\uninstall.dat", st.logEntries, err)) st.warnings.push_back(err);
+    }
 
     // Registered after the point of no return so a rollback never leaves a stale entry.
     if (RegisterInAppsList()) {
@@ -1015,6 +1720,7 @@ static int DoInstall(InstallState& st) {
 
     for (auto& run : cfg.run) {
         if (HasFlag(run.flags, L"postinstall")) continue;
+        if (!ComponentsSelected(run.components) || !CheckPasses(run.check, run.file)) continue;
         NotifyText(WM_APP_STATUS, L"Finishing installation...");
         NotifyText(WM_APP_FILE, run.desc.empty() ? ExpandConstants(run.file) : StripAmp(run.desc));
         NotifyProgress(-1);
@@ -1033,6 +1739,18 @@ static void Rollback(InstallState& st) {
         SetFileAttributesW(it->c_str(), FILE_ATTRIBUTE_NORMAL);
         DeleteFileW(it->c_str());
     }
+    // Put back the files an update replaced.
+    size_t restored = 0;
+    for (auto it = st.backups.rbegin(); it != st.backups.rend(); ++it) {
+        if (MoveFileExW(it->saved.c_str(), it->original.c_str(), MOVEFILE_COPY_ALLOWED | MOVEFILE_REPLACE_EXISTING)) {
+            SetFileAttributesW(it->original.c_str(), it->attrs);
+            ++restored;
+        } else {
+            Log(L"Could not restore " + it->original + L" (" + ErrText(GetLastError()) + L"); the previous version is in " + it->saved);
+        }
+    }
+    if (!st.backups.empty()) Log(L"Restored " + std::to_wstring(restored) + L" of " + std::to_wstring(st.backups.size()) + L" replaced file(s)");
+    if (!st.backupDir.empty() && restored == st.backups.size()) RemoveDirectoryW(st.backupDir.c_str());
     for (auto it = st.createdDirs.rbegin(); it != st.createdDirs.rend(); ++it) RemoveDirectoryW(it->c_str());
 }
 
@@ -1152,6 +1870,7 @@ static void ApplyFonts() {
         SendMessageW(h, WM_SETFONT, (WPARAM)g.font, TRUE);
     for (HWND h : g.taskChecks) SendMessageW(h, WM_SETFONT, (WPARAM)g.font, TRUE);
     for (HWND h : g.runChecks) SendMessageW(h, WM_SETFONT, (WPARAM)g.font, TRUE);
+    if (g.comps) SendMessageW(g.comps, WM_SETFONT, (WPARAM)g.font, TRUE);
     // Rich edits keep their streamed formatting; only plain text uses this.
     for (HWND h : {g.license, g.info}) if (h) SendMessageW(h, WM_SETFONT, (WPARAM)g.font, TRUE);
 }
@@ -1174,6 +1893,14 @@ static void Layout() {
     for (size_t i = 0; i < g.taskChecks.size(); ++i)
         MoveWindow(g.taskChecks[i], S(48), S(128) + (int)i * S(26), right - S(48), S(20), TRUE);
     MoveWindow(g.memo, x, S(124), w, lineY - S(14) - S(124), TRUE);
+    if (g.comps) {
+        MoveWindow(g.comps, x, S(118), w, lineY - S(36) - S(118), TRUE);
+        RECT rc;
+        GetClientRect(g.comps, &rc);
+        int sizeW = S(80);
+        ListView_SetColumnWidth(g.comps, 0, rc.right - sizeW);
+        ListView_SetColumnWidth(g.comps, 1, sizeW);
+    }
     MoveWindow(g.status, x, S(84), w, S(18), TRUE);
     MoveWindow(g.file, x, S(104), w, S(18), TRUE);
     MoveWindow(g.progress, x, S(128), w, S(18), TRUE);
@@ -1186,6 +1913,11 @@ static void SetDefault(HWND def) {
 
 static void FillReadyMemo() {
     std::wstring s = L"Destination location:\r\n      " + g.installDir;
+    if (!cfg.components.empty()) {
+        s += L"\r\n\r\nSelected components:";
+        for (auto& c : cfg.components)
+            if (ComponentSelected(c.name)) s += L"\r\n      " + c.desc;
+    }
     std::wstring tasks;
     for (size_t i = 0; i < g.taskChecks.size(); ++i)
         if (SendMessageW(g.taskChecks[i], BM_GETCHECK, 0, 0) == BST_CHECKED)
@@ -1211,11 +1943,13 @@ static void SetPageIndex(int idx) {
     show(g.dir, p == PG_DIR);
     show(g.browse, p == PG_DIR);
     for (HWND h : g.taskChecks) show(h, p == PG_TASKS);
+    if (g.comps) show(g.comps, p == PG_COMPONENTS);
     show(g.memo, p == PG_READY);
     show(g.status, p == PG_INSTALL);
     show(g.file, p == PG_INSTALL);
     show(g.progress, p == PG_INSTALL);
-    for (HWND h : g.runChecks) show(h, p == PG_FINISH && g.success);
+    for (size_t k = 0; k < g.runChecks.size(); ++k)
+        show(g.runChecks[k], p == PG_FINISH && g.success && ComponentsSelected(cfg.run[g.runEntry[k]].components));
     show(g.back, p != PG_WELCOME && p != PG_FINISH);
     show(g.cancel, p != PG_FINISH);
 
@@ -1293,7 +2027,11 @@ static void Paint(HDC dc) {
             RECT pr = {x, y, x + w, y + S(20)};
             DrawTextW(dc, g.installDir.c_str(), -1, &pr, DT_SINGLELINE | DT_PATH_ELLIPSIS | DT_NOPREFIX);
             y += S(36);
-            for (HWND h : g.runChecks) { MoveWindow(h, x, y, w, S(20), TRUE); y += S(24); }
+            for (size_t k = 0; k < g.runChecks.size(); ++k) {
+                if (!ComponentsSelected(cfg.run[g.runEntry[k]].components)) continue;
+                MoveWindow(g.runChecks[k], x, y, w, S(20), TRUE);
+                y += S(24);
+            }
             RECT fr = {x, lineY - S(30), x + w, lineY - S(8)};
             SelectObject(dc, g.font);
             DrawTextW(dc, L"Click Finish to exit Setup.", -1, &fr, DT_WORDBREAK | DT_NOPREFIX);
@@ -1314,6 +2052,7 @@ static void Paint(HDC dc) {
         case PG_LICENSE: title = L"License Agreement"; sub = L"Please read the following important information before continuing."; break;
         case PG_INFO:    title = L"Information"; sub = L"Please read the following important information before continuing."; break;
         case PG_DIR:     title = L"Select Destination Location"; sub = L"Where should " + app + L" be installed?"; break;
+        case PG_COMPONENTS: title = L"Select Components"; sub = L"Which components should be installed?"; break;
         case PG_TASKS:   title = L"Select Additional Tasks"; sub = L"Which additional tasks should be performed?"; break;
         case PG_READY:   title = L"Ready to Install"; sub = L"Setup is now ready to begin installing " + app + L" on your computer."; break;
         default:         title = L"Installing"; sub = L"Please wait while Setup installs " + app + L" on your computer."; break;
@@ -1334,6 +2073,12 @@ static void Paint(HDC dc) {
             y += DrawBlock(dc, g.font, text, L"Setup will install " + app + L" into the following folder.", x, y, w) + S(12);
             DrawBlock(dc, g.font, text, L"To continue, click Next. If you would like to select a different folder, click Browse.", x, y, w);
             DrawBlock(dc, g.font, text, L"At least " + FormatSize(g.requiredBytes) + L" of free disk space is required.", x, lineY - S(32), w);
+            break;
+        case PG_COMPONENTS:
+            DrawBlock(dc, g.font, text, L"Select the components you want to install; clear the components you do not want "
+                                        L"to install. Click Next when you are ready to continue.", x, y, w);
+            DrawBlock(dc, g.font, text, L"Current selection requires at least " + FormatSize(g.requiredBytes) + L" of disk space.",
+                      x, lineY - S(28), w);
             break;
         case PG_TASKS:
             DrawBlock(dc, g.font, text, L"Select the additional tasks you would like Setup to perform while installing " +
@@ -1458,7 +2203,7 @@ template <class Pick>
 static void RunPostInstallWhere(Pick pick) {
     for (size_t i = 0; i < cfg.run.size(); ++i) {
         const RunEntry& r = cfg.run[i];
-        if (!HasFlag(r.flags, L"postinstall") || !pick(i, r)) continue;
+        if (!HasFlag(r.flags, L"postinstall") || !pick(i, r) || !ComponentsSelected(r.components) || !CheckPasses(r.check, r.file)) continue;
         std::wstring err;
         bool asUser = !HasFlag(r.flags, L"runascurrentuser");
         if (!Execute(r, false, asUser, err) && !g.silent) MessageBoxW(g.wnd, err.c_str(), L"Setup", MB_OK | MB_ICONERROR);
@@ -1575,7 +2320,7 @@ static LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
         if (!g.noRun) {
             for (size_t i = 0; i < cfg.run.size(); ++i) {
                 const RunEntry& r = cfg.run[i];
-                if (!HasFlag(r.flags, L"postinstall")) continue;
+                if (!HasFlag(r.flags, L"postinstall") || !CheckPasses(r.check, r.file)) continue;
                 HWND h = mk(L"BUTTON", RunCheckText(r), WS_TABSTOP | BS_AUTOCHECKBOX, IDC_RUN0 + (int)g.runChecks.size());
                 SendMessageW(h, BM_SETCHECK, HasFlag(r.flags, L"unchecked") ? BST_UNCHECKED : BST_CHECKED, 0);
                 g.runChecks.push_back(h);
@@ -1583,10 +2328,38 @@ static LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
             }
         }
 
+        if (!cfg.components.empty()) {
+            g.comps = mk(WC_LISTVIEWW, L"", WS_TABSTOP | WS_BORDER | LVS_REPORT | LVS_SINGLESEL | LVS_NOCOLUMNHEADER | LVS_SHOWSELALWAYS,
+                         IDC_COMPONENTS);
+            ListView_SetExtendedListViewStyle(g.comps, LVS_EX_CHECKBOXES | LVS_EX_FULLROWSELECT | LVS_EX_DOUBLEBUFFER);
+            LVCOLUMNW col = {LVCF_WIDTH};
+            col.cx = 100;
+            ListView_InsertColumn(g.comps, 0, &col);
+            col.mask |= LVCF_FMT;
+            col.fmt = LVCFMT_RIGHT;
+            ListView_InsertColumn(g.comps, 1, &col);
+            g.compsLoading = true;
+            for (size_t i = 0; i < cfg.components.size(); ++i) {
+                const ComponentEntry& c = cfg.components[i];
+                std::wstring text = c.desc + (HasFlag(c.flags, L"fixed") ? L" (required)" : L"");
+                LVITEMW it = {LVIF_TEXT | LVIF_PARAM};
+                it.iItem = (int)i;
+                it.pszText = text.data();
+                it.lParam = (LPARAM)i;
+                ListView_InsertItem(g.comps, &it);
+                ULONGLONG bytes = _wcstoui64(c.size.c_str(), nullptr, 10);
+                std::wstring size = bytes ? FormatSize(bytes) : L"";
+                ListView_SetItemText(g.comps, (int)i, 1, size.data());
+                ListView_SetCheckState(g.comps, (int)i, ComponentSelected(c.name));
+            }
+            g.compsLoading = false;
+        }
+
         g.pages = {PG_WELCOME};
         if (g.license) g.pages.push_back(PG_LICENSE);
         if (g.info) g.pages.push_back(PG_INFO);
         if (cfg.GetBool(L"AllowChangeDir", true)) g.pages.push_back(PG_DIR);
+        if (g.comps) g.pages.push_back(PG_COMPONENTS);
         if (!g.taskChecks.empty()) g.pages.push_back(PG_TASKS);
         g.pages.insert(g.pages.end(), {PG_READY, PG_INSTALL, PG_FINISH});
 
@@ -1636,6 +2409,20 @@ static LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
     }
     case WM_NOTIFY: {
         NMHDR* nm = (NMHDR*)lp;
+        if (g.comps && nm->hwndFrom == g.comps && (nm->code == LVN_ITEMCHANGING || nm->code == LVN_ITEMCHANGED)) {
+            NMLISTVIEW* lv = (NMLISTVIEW*)lp;
+            if (!(lv->uChanged & LVIF_STATE) || ((lv->uNewState ^ lv->uOldState) & LVIS_STATEIMAGEMASK) == 0) return FALSE;
+            if (lv->iItem < 0 || lv->iItem >= (int)cfg.components.size()) return FALSE;
+            const ComponentEntry& c = cfg.components[lv->iItem];
+            bool checked = (lv->uNewState & LVIS_STATEIMAGEMASK) == INDEXTOSTATEIMAGEMASK(2);
+            bool initializing = (lv->uOldState & LVIS_STATEIMAGEMASK) == 0;  // the list setting up its check boxes
+            if (initializing || g.compsLoading) return FALSE;
+            if (nm->code == LVN_ITEMCHANGING) return HasFlag(c.flags, L"fixed") && !checked;  // TRUE blocks unchecking a required component
+            g.compSel[c.name] = checked;
+            UpdateRequiredBytes();
+            InvalidateRect(hwnd, nullptr, TRUE);  // "Current selection requires at least ..."
+            return 0;
+        }
         if (nm->code == EN_LINK) {
             ENLINK* link = (ENLINK*)lp;
             if (link->msg == WM_LBUTTONUP) {
@@ -1765,11 +2552,118 @@ static std::vector<std::wstring> g_uninstFailed;
 // this process and deletes uninstall.exe itself afterwards.
 static bool g_inPlaceUninstall = false;
 
+// The component selection: each component's default, then what an existing
+// installation in `dir` had (components it did not know keep their default),
+// then /COMPONENTS= (exactly those, plus the fixed ones). Returns false if the
+// list names an unknown component.
+static bool LoadComponents(const std::wstring& dir, const std::wstring& list, bool hasList) {
+    g.compSel.clear();
+    g.compInstalled.clear();
+    for (auto& c : cfg.components) g.compSel[c.name] = !HasFlag(c.flags, L"unchecked");
+    LogRecords entries;
+    ReadUninstallLog(dir + L"\\uninstall.dat", entries);
+    bool remembered = false;
+    for (auto& [t, p] : entries) {
+        if (t != L'C') continue;
+        size_t sep = p.find(L'\x1F');
+        std::wstring name = Lower(p.substr(0, sep));
+        if (sep != std::wstring::npos && g.compSel.count(name)) {
+            g.compSel[name] = p.substr(sep + 1) == L"1";
+            if (g.compSel[name]) g.compInstalled.insert(name);
+            remembered = true;
+        }
+    }
+    if (remembered) Log(L"Components of the existing installation: " + ComponentsSummary());
+    bool ok = true;
+    if (hasList) {
+        for (auto& [n, sel] : g.compSel) sel = false;
+        std::wstring spaced = list;
+        std::replace(spaced.begin(), spaced.end(), L',', L' ');
+        for (auto& n : Words(spaced)) {
+            if (g.compSel.count(Lower(n))) {
+                g.compSel[Lower(n)] = true;
+            } else {
+                Log(L"/COMPONENTS: unknown component \"" + n + L"\"");
+                ok = false;
+            }
+        }
+    }
+    for (auto& c : cfg.components)
+        if (HasFlag(c.flags, L"fixed")) g.compSel[c.name] = true;
+    UpdateRequiredBytes();
+    return ok;
+}
+
+// Undoes the registry, association and PATH changes recorded in uninstall.dat
+// (see ApplyRegistry): values first, then key trees, then keys left empty.
+static void UndoSystemChanges(const std::vector<std::pair<wchar_t, std::wstring>>& entries) {
+    auto split = [](const std::wstring& s, std::wstring& a, std::wstring& b) {
+        size_t p = s.find(L'\x1F');
+        a = p == std::wstring::npos ? s : s.substr(0, p);
+        b = p == std::wstring::npos ? L"" : s.substr(p + 1);
+    };
+    auto open = [](const std::wstring& path, HKEY& root, std::wstring& sub) {
+        REGSAM view;
+        return ParseRegPath(path, root, sub, view);
+    };
+    std::vector<std::wstring> empties;
+    for (int pass = 0; pass < 2; ++pass)
+        for (auto& [t, p] : entries) {
+            HKEY root; std::wstring sub, key, extra;
+            split(p, key, extra);
+            if (pass == 0 && (t == L'V' || t == L'A')) {
+                if (!open(key, root, sub)) continue;
+                HKEY k;
+                if (RegOpenKeyExW(root, sub.c_str(), 0, KEY_READ | KEY_WRITE, &k) != ERROR_SUCCESS) continue;
+                bool del = t == L'V';
+                if (t == L'A') {  // the extension's default handler, only if it is still ours
+                    wchar_t buf[512]; DWORD size = sizeof(buf), type = 0;
+                    del = RegQueryValueExW(k, L"", nullptr, &type, (BYTE*)buf, &size) == ERROR_SUCCESS && type == REG_SZ &&
+                          IEquals(buf, extra);
+                }
+                if (del && RegDeleteValueW(k, t == L'A' ? L"" : extra.c_str()) == ERROR_SUCCESS)
+                    Log(L"Removed registry value: " + key + L"\\" + (t == L'A' || extra.empty() ? L"(Default)" : extra));
+                RegCloseKey(k);
+            } else if (pass == 0 && t == L'N') {
+                HKEY r = IEquals(key, L"HKLM") ? HKEY_LOCAL_MACHINE : HKEY_CURRENT_USER;
+                if (ChangePath(r, extra, false)) Log(L"Removed from PATH: " + extra);
+            } else if (pass == 1 && (t == L'K' || t == L'O')) {
+                if (!open(key, root, sub) || sub.empty()) continue;
+                if (t == L'O') {  // a ProgId or protocol: only while it still opens this installation
+                    std::wstring cmd = ReadRegString(root, sub + L"\\shell\\open\\command", nullptr);
+                    if (!cmd.empty() && Lower(cmd).find(Lower(g.installDir) + L"\\") == std::wstring::npos) {
+                        Log(L"Registry key now belongs to another program; left in place: " + key);
+                        continue;
+                    }
+                }
+                if (RegDeleteTreeW(root, sub.c_str()) == ERROR_SUCCESS) {
+                    RegDeleteKeyExW(root, sub.c_str(), KEY_WOW64_64KEY, 0);
+                    Log(L"Removed registry key: " + key);
+                }
+            } else if (pass == 1 && t == L'E') {
+                empties.push_back(key);
+            }
+        }
+    std::sort(empties.begin(), empties.end(), [](const std::wstring& x, const std::wstring& y) { return x.size() > y.size(); });
+    for (auto& key : empties) {
+        HKEY root, k; std::wstring sub;
+        if (!open(key, root, sub) || sub.empty() || RegOpenKeyExW(root, sub.c_str(), 0, KEY_READ, &k) != ERROR_SUCCESS) continue;
+        DWORD subkeys = 1, values = 1;
+        RegQueryInfoKeyW(k, nullptr, nullptr, nullptr, &subkeys, nullptr, nullptr, &values, nullptr, nullptr, nullptr, nullptr);
+        RegCloseKey(k);
+        if (!subkeys && !values && RegDeleteKeyExW(root, sub.c_str(), KEY_WOW64_64KEY, 0) == ERROR_SUCCESS)
+            Log(L"Removed empty registry key: " + key);
+    }
+    SHChangeNotify(SHCNE_ASSOCCHANGED, SHCNF_IDLIST, nullptr, nullptr);
+}
+
 static int DoUninstall() {
     Log(L"Uninstalling from: " + g.installDir);
+    LoadComponents(g.installDir, L"", false);  // for [UninstallRun] entries with Components
     g_uninstFailed.clear();
     NotifyProgress(-1);
     for (auto& r : cfg.uninstallRun) {
+        if (!ComponentsSelected(r.components) || !CheckPasses(r.check, r.file)) continue;
         NotifyText(WM_APP_STATUS, L"Running uninstall tasks...");
         NotifyText(WM_APP_FILE, r.desc.empty() ? ExpandConstants(r.file) : StripAmp(r.desc));
         std::wstring err;
@@ -1779,10 +2673,16 @@ static int DoUninstall() {
     std::vector<std::pair<wchar_t, std::wstring>> entries;
     ReadUninstallLog(g.installDir + L"\\uninstall.dat", entries);
     std::vector<std::wstring> files, dirs, regKeys;
+    std::vector<std::pair<wchar_t, std::wstring>> system;  // registry, associations, PATH
     for (auto& [type, path] : entries) {
         if (type == L'D') dirs.push_back(path);
         else if (type == L'R') regKeys.push_back(path);
-        else files.push_back(path);
+        else if (type == L'F') files.push_back(path);
+        else if (type != L'M') system.push_back({type, path});
+    }
+    if (!system.empty()) {
+        NotifyText(WM_APP_STATUS, L"Removing registry entries...");
+        UndoSystemChanges(system);
     }
     NotifyText(WM_APP_STATUS, L"Removing files...");
     NotifyProgress(0);
@@ -1836,18 +2736,170 @@ static bool RunWebUi(int&) { return false; }
 // Uninstaller
 // ===========================================================================
 struct Args {
-    bool silent = false, noRun = false, help = false, nativeUi = false, webDevTools = false, confirmed = false;
-    std::wstring dir, log, uninstallDir, inPlaceDir;
+    bool silent = false, noRun = false, help = false, nativeUi = false, webDevTools = false, confirmed = false, updateOnly = false;
+    bool allUsers = false, currentUser = false, hasComponents = false;
+    std::wstring dir, log, uninstallDir, inPlaceDir, components;
     DWORD waitPid = 0;
 };
 
+// ---- Install scope and elevation --------------------------------------------
+// Starts this program again with administrator rights and the same arguments
+// (plus extra), waits for it and returns its exit code; -2 if the user declined
+// the UAC prompt, -1 on other errors.
+static int RelaunchElevated(const std::wstring& extra) {
+    std::wstring params = PathGetArgsW(GetCommandLineW());
+    params += extra;
+    Log(L"Restarting with administrator rights");
+    if (g_log != INVALID_HANDLE_VALUE) {  // the elevated copy appends to the same log
+        CloseHandle(g_log);
+        g_log = INVALID_HANDLE_VALUE;
+    }
+    SHELLEXECUTEINFOW sei = {sizeof(sei)};
+    sei.fMask = SEE_MASK_NOCLOSEPROCESS | SEE_MASK_NOASYNC | SEE_MASK_FLAG_NO_UI;
+    sei.lpVerb = L"runas";
+    sei.lpFile = g.exePath.c_str();
+    sei.lpParameters = params.c_str();
+    sei.lpDirectory = g.exeDir.c_str();
+    sei.nShow = SW_SHOWNORMAL;
+    if (!ShellExecuteExW(&sei)) return GetLastError() == ERROR_CANCELLED ? -2 : -1;
+    DWORD code = 1;
+    if (sei.hProcess) {
+        WaitForSingleObject(sei.hProcess, INFINITE);
+        GetExitCodeProcess(sei.hProcess, &code);
+        CloseHandle(sei.hProcess);
+    }
+    return (int)code;
+}
+
+static bool InstalledIn(HKEY root) {
+    if (!RegisterInAppsList()) return false;
+    std::wstring dir = Trim(ReadRegString(root, UninstallSubkey(), L"InstallLocation"));
+    if (dir.size() >= 2 && dir.front() == L'"' && dir.back() == L'"') dir = dir.substr(1, dir.size() - 2);
+    return !dir.empty() && IsDir(dir);
+}
+
+// Returns 1 (only for me), 2 (all users) or 0 (cancelled).
+static int AskScope(bool preferGlobal) {
+    std::wstring title = L"Setup - " + g.appName, main = L"Who should " + g.appName + L" be installed for?";
+    TASKDIALOG_BUTTON buttons[] = {
+        {101, L"Only for me\nInstalled in your user profile. No administrator rights are needed."},
+        {102, L"For all users of this computer\nRequires administrator rights."}};
+    TASKDIALOGCONFIG c = {sizeof(c)};
+    c.dwFlags = TDF_USE_COMMAND_LINKS | TDF_ALLOW_DIALOG_CANCELLATION;
+    c.pszWindowTitle = title.c_str();
+    c.pszMainInstruction = main.c_str();
+    c.dwCommonButtons = TDCBF_CANCEL_BUTTON;
+    c.pButtons = buttons;
+    c.cButtons = ARRAYSIZE(buttons);
+    c.nDefaultButton = preferGlobal ? 102 : 101;
+    c.cxWidth = 280;  // dialog units
+    HICON icon = (HICON)LoadImageW(g.inst, MAKEINTRESOURCEW(1), IMAGE_ICON, GetSystemMetrics(SM_CXICON), GetSystemMetrics(SM_CYICON), 0);
+    if (icon) {
+        c.dwFlags |= TDF_USE_HICON_MAIN;
+        c.hMainIcon = icon;
+    }
+    c.pfCallback = [](HWND h, UINT n, WPARAM, LPARAM, LONG_PTR) -> HRESULT {
+        if (n == TDN_CREATED && !g.elevated) SendMessageW(h, TDM_SET_BUTTON_ELEVATION_REQUIRED_STATE, 102, TRUE);
+        return S_OK;
+    };
+    int pressed = 0;
+    HRESULT hr = TaskDialogIndirect(&c, &pressed, nullptr, nullptr);
+    if (icon) DestroyIcon(icon);
+    if (FAILED(hr)) return preferGlobal ? 2 : 1;
+    return pressed == 101 ? 1 : pressed == 102 ? 2 : 0;
+}
+
+// Decides whether to install for all users (g.admin), restarting elevated when
+// needed. Returns -1 to continue in this process, otherwise the exit code.
+static int ChooseScope(const Args& a) {
+    std::wstring scope = cfg.Get(L"Scope", L"user");
+    if (scope == L"user") { g.admin = false; return -1; }
+    if (scope == L"global") { g.admin = g.elevated; return -1; }  // the manifest already asked for elevation
+    bool preferGlobal = scope == L"preferglobal";
+    std::wstring title = L"Setup - " + g.appName;
+    bool fromDialog = false, want;
+    if (a.allUsers || a.currentUser) {
+        want = a.allUsers;
+    } else if (InstalledIn(HKEY_LOCAL_MACHINE) != InstalledIn(HKEY_CURRENT_USER)) {
+        want = InstalledIn(HKEY_LOCAL_MACHINE);  // update the existing installation where it is
+        Log(std::wstring(L"Existing installation found for ") + (want ? L"all users" : L"the current user"));
+    } else if (!g.silent) {
+        fromDialog = true;
+        int r = AskScope(preferGlobal);
+        if (!r) return 2;
+        want = r == 2;
+    } else {
+        want = preferGlobal;
+    }
+    for (;;) {
+        Log(std::wstring(L"Install scope: ") + (want ? L"all users" : L"current user"));
+        if (!want || g.elevated) {
+            g.admin = want;
+            return -1;
+        }
+        int rc = RelaunchElevated(L" /ALLUSERS");
+        if (rc >= 0) return rc;
+        if (rc == -2 && fromDialog) {  // declined the UAC prompt: ask again
+            int r = AskScope(preferGlobal);
+            if (!r) return 2;
+            want = r == 2;
+            continue;
+        }
+        if (rc == -2 && preferGlobal && !a.allUsers && !InstalledIn(HKEY_LOCAL_MACHINE)) {
+            Log(L"Administrator rights were not granted; installing for the current user");
+            want = false;
+            continue;
+        }
+        if (!g.silent)
+            MessageBoxW(nullptr, (L"Installing " + g.appName + L" for all users requires administrator rights.").c_str(),
+                        title.c_str(), MB_OK | MB_ICONWARNING);
+        return rc == -2 ? 2 : 1;
+    }
+}
+
+// The scope an installation was made with, from its uninstall.dat.
+static bool InstalledForAllUsers(const std::wstring& dir) {
+    std::vector<std::pair<wchar_t, std::wstring>> entries;
+    ReadUninstallLog(dir + L"\\uninstall.dat", entries);
+    for (auto& [t, p] : entries)
+        if (t == L'M') return IEquals(p, L"global");
+    for (auto& [t, p] : entries)  // older logs: an HKLM Apps-list entry
+        if (t == L'R' && IStartsWith(p, L"HKLM\\")) return true;
+    return false;
+}
+
+static void DeleteTree(const std::wstring& dir) {
+    WIN32_FIND_DATAW fd;
+    HANDLE f = FindFirstFileW((dir + L"\\*").c_str(), &fd);
+    if (f != INVALID_HANDLE_VALUE) {
+        do {
+            if (!wcscmp(fd.cFileName, L".") || !wcscmp(fd.cFileName, L"..")) continue;
+            std::wstring p = dir + L"\\" + fd.cFileName;
+            if ((fd.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) && !(fd.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT)) DeleteTree(p);
+            else { SetFileAttributesW(p.c_str(), FILE_ATTRIBUTE_NORMAL); DeleteFileW(p.c_str()); }
+        } while (FindNextFileW(f, &fd));
+        FindClose(f);
+    }
+    RemoveDirectoryW(dir.c_str());
+}
+
 static int RunUninstaller(Args a) {
+    bool stage1 = a.uninstallDir.empty();
     if (!a.inPlaceDir.empty()) {  // NSIS-style: uninstall synchronously in place, no temp copy
         g_inPlaceUninstall = true;
         a.uninstallDir = a.inPlaceDir;
     }
     std::wstring title = g.appName + L" Uninstall";
     auto box = [&](const std::wstring& m, UINT flags) { return g.silent ? IDOK : MessageBoxW(nullptr, m.c_str(), title.c_str(), flags); };
+    // An installation for all users needs administrator rights to remove. The
+    // first stage restarts elevated; the temp copy it starts inherits that.
+    g.admin = InstalledForAllUsers(stage1 && !g_inPlaceUninstall ? g.exeDir : a.uninstallDir);  // for {autopf} etc.
+    if ((stage1 || g_inPlaceUninstall) && !g.elevated && g.admin) {
+        int rc = RelaunchElevated(L"");
+        if (rc >= 0) return rc;
+        box(L"Removing " + g.appName + L" requires administrator rights, because it is installed for all users.", MB_OK | MB_ICONWARNING);
+        return rc == -2 ? 2 : 1;
+    }
     auto confirmText = L"Are you sure you want to completely remove " + g.appName + L" and all of its components?";
     bool fallback = cfg.GetBool(L"CustomUIFallback", true);
     // The web UI (when present) asks for confirmation itself.
@@ -1896,6 +2948,7 @@ static int RunUninstaller(Args a) {
         if (p) { WaitForSingleObject(p, 30000); CloseHandle(p); }
     }
     g.installDir = a.uninstallDir;
+    LoadComponents(g.installDir, L"", false);  // what is installed, for the web UI's info.components
 
     int rc = -1;
     if (webPossible && !a.confirmed) {
@@ -1962,6 +3015,9 @@ static Args ParseArgs() {
         std::wstring pid;
         if (IEquals(s, L"/S") || IEquals(s, L"/SILENT") || IEquals(s, L"/VERYSILENT") || IEquals(s, L"/QUIET")) a.silent = true;
         else if (IEquals(s, L"/NORUN")) a.noRun = true;
+        else if (IEquals(s, L"/UPDATE")) a.updateOnly = true;
+        else if (IEquals(s, L"/ALLUSERS")) a.allUsers = true;
+        else if (IEquals(s, L"/CURRENTUSER")) a.currentUser = true;
         else if (IEquals(s, L"/NATIVEUI")) a.nativeUi = true;
         else if (IEquals(s, L"/WEBDEVTOOLS")) a.webDevTools = true;
         else if (IEquals(s, L"/CONFIRMED")) a.confirmed = true;
@@ -1969,6 +3025,7 @@ static Args ParseArgs() {
         else if (IEquals(s, L"/?") || IEquals(s, L"/HELP") || IEquals(s, L"-h") || IEquals(s, L"--help")) a.help = true;
         else if (value(L"/DIR=", a.dir) || value(L"/D=", a.dir)) {}
         else if (value(L"/LOG=", a.log)) {}
+        else if (value(L"/COMPONENTS=", a.components)) a.hasComponents = true;
         else if (value(L"/UNINSTALLDIR=", a.uninstallDir)) {}
         else if (value(L"/WAITPID=", pid)) a.waitPid = wcstoul(pid.c_str(), nullptr, 10);
     }
@@ -1983,6 +3040,23 @@ static Args ParseArgs() {
         while (a.inPlaceDir.size() > 3 && a.inPlaceDir.back() == L'\\') a.inPlaceDir.pop_back();
     }
     return a;
+}
+
+// Installer /WAITPID=<pid>: an application that started its own update waits
+// here until it has exited, so its files are no longer locked.
+static void WaitForPid(DWORD pid) {
+    if (!pid) return;
+    HANDLE p = OpenProcess(SYNCHRONIZE, FALSE, pid);
+    if (!p) {
+        Log(L"Process " + std::to_wstring(pid) + L" is not running");
+        return;
+    }
+    Log(L"Waiting for process " + std::to_wstring(pid) + L" to exit");
+    DWORD w = WaitForSingleObject(p, kWaitPidTimeoutMs);
+    CloseHandle(p);
+    Log(w == WAIT_OBJECT_0 ? L"Process " + std::to_wstring(pid) + L" has exited"
+                           : L"Process " + std::to_wstring(pid) + L" is still running after " +
+                                 std::to_wstring(kWaitPidTimeoutMs / 1000) + L" seconds; continuing");
 }
 
 int WINAPI wWinMain(HINSTANCE inst, HINSTANCE, PWSTR, int show) {
@@ -2002,7 +3076,6 @@ int WINAPI wWinMain(HINSTANCE inst, HINSTANCE, PWSTR, int show) {
     cfg.Deserialize(DecodeText(data, size));
     g.appName = cfg.Get(L"AppName", L"Application");
     g.appVersion = cfg.Get(L"AppVersion", L"1.0");
-    g.admin = cfg.GetBool(L"Admin");
     g.elevated = IsProcessElevated();
     std::wstring color = cfg.Get(L"WizardColor");
     if (color.size() == 7 && color[0] == L'#') {
@@ -2020,7 +3093,7 @@ int WINAPI wWinMain(HINSTANCE inst, HINSTANCE, PWSTR, int show) {
     }
 
     CoInitializeEx(nullptr, COINIT_APARTMENTTHREADED | COINIT_DISABLE_OLE1DDE);
-    INITCOMMONCONTROLSEX icc = {sizeof(icc), ICC_STANDARD_CLASSES | ICC_PROGRESS_CLASS};
+    INITCOMMONCONTROLSEX icc = {sizeof(icc), ICC_STANDARD_CLASSES | ICC_PROGRESS_CLASS | ICC_LISTVIEW_CLASSES};
     InitCommonControlsEx(&icc);
 
     int rc;
@@ -2038,30 +3111,72 @@ int WINAPI wWinMain(HINSTANCE inst, HINSTANCE, PWSTR, int show) {
                     L"/DIR=\"path\"\t\tInstall to the given folder\n"
                     L"/NORUN\t\t\tDo not run any post-install programs\n"
                     L"/LOG=\"file\"\t\tWrite a log of the installation\n"
+                    L"/WAITPID=pid\t\tFirst wait (up to 60 s) for that process to exit\n"
+                    L"/UPDATE\t\t\tOnly update an existing installation (exit code 3 if none)\n"
+                    L"/ALLUSERS, /CURRENTUSER\tInstall for all users or only for you (when the setup allows both)\n"
+                    L"/COMPONENTS=\"a,b\"\tInstall exactly these components (plus the required ones)\n"
                     L"/NATIVEUI\t\tUse the classic wizard instead of the web UI\n"
                     L"/WEBDEVTOOLS\t\tEnable developer tools in the web UI (F12)\n\n"
-                    L"Exit codes: 0 success, 1 failed, 2 cancelled",
+                    L"Exit codes: 0 success, 1 failed, 2 cancelled, 3 not installed (/UPDATE)",
                     (L"Setup - " + g.appName).c_str(), MB_OK | MB_ICONINFORMATION);
         rc = 0;
+    } else if (DWORD need[4], have[4]; ParseVersion(cfg.Get(L"MinVersion"), need) && WindowsVersion(have) && CompareVersion(have, need) < 0) {
+        std::wstring m = g.appName + L" requires Windows " + cfg.Get(L"MinVersion") + L" or later. This computer has Windows " +
+                         std::to_wstring(have[0]) + L"." + std::to_wstring(have[1]) + L"." + std::to_wstring(have[2]) + L".";
+        Log(m);
+        if (!g.silent) MessageBoxW(nullptr, m.c_str(), (L"Setup - " + g.appName).c_str(), MB_OK | MB_ICONERROR);
+        rc = 1;
+    } else if ((rc = ChooseScope(a)) >= 0) {
+        // Cancelled, or the elevated copy did the installation.
     } else {
         HANDLE mutex = CreateMutexW(nullptr, TRUE, (L"Local\\SetupBuilder_" + g.appName).c_str());
         if (GetLastError() == ERROR_ALREADY_EXISTS) {
             if (!g.silent) MessageBoxW(nullptr, L"Setup is already running.", (L"Setup - " + g.appName).c_str(), MB_OK | MB_ICONWARNING);
             return 1;
         }
-        g.requiredBytes = payload.footer.rawSize;
+        // FilesBytes (builders from 2.5): the files' full size, which identical
+        // files packed once make larger than the payload.
+        ULONGLONG files = _wcstoui64(cfg.Get(L"FilesBytes").c_str(), nullptr, 10);
+        g.payloadBytes = g.requiredBytes = files ? files : payload.footer.rawSize;
         CloseHandle(payload.file);
         payload.file = INVALID_HANDLE_VALUE;
-        g.installDir = a.dir;
-        if (g.installDir.empty() && RegisterInAppsList()) {  // upgrade: reuse the previous install folder
-            std::wstring prev = Trim(ReadRegString(UninstallRoot(), UninstallSubkey(), L"InstallLocation"));
+        std::wstring prev;  // the previous install folder, from the Settings > Apps entry
+        if (RegisterInAppsList()) {
+            prev = Trim(ReadRegString(UninstallRoot(), UninstallSubkey(), L"InstallLocation"));
             if (prev.size() >= 2 && prev.front() == L'"' && prev.back() == L'"') prev = prev.substr(1, prev.size() - 2);  // NSIS quotes it
-            if (!prev.empty() && IsDir(prev)) {
-                g.installDir = prev;
-                Log(L"Previous installation found: " + prev);
-            }
+            if (!IsDir(prev)) prev.clear();
+        }
+        g.installDir = a.dir;
+        if (g.installDir.empty() && !prev.empty()) {  // upgrade: reuse the previous install folder
+            g.installDir = prev;
+            Log(L"Previous installation found: " + prev);
         }
         if (g.installDir.empty()) g.installDir = ExpandConstants(cfg.Get(L"DefaultDirName"));
+
+        // /UPDATE: only update an existing installation, never install fresh.
+        // Installed = a Settings > Apps entry whose folder exists, or uninstall.dat
+        // in the target folder (for setups without the Apps entry).
+        if (a.updateOnly && prev.empty() && !Exists(g.installDir + L"\\uninstall.dat")) {
+            Log(L"/UPDATE: " + g.appName + L" is not installed, so there is nothing to update. Exit code: " +
+                std::to_wstring(kExitNotInstalled));
+            if (!g.silent)
+                MessageBoxW(nullptr, (g.appName + L" is not installed, so it cannot be updated.").c_str(),
+                            (L"Setup - " + g.appName).c_str(), MB_OK | MB_ICONINFORMATION);
+            CloseHandle(mutex);
+            if (g_log != INVALID_HANDLE_VALUE) CloseHandle(g_log);
+            CoUninitialize();
+            return kExitNotInstalled;
+        }
+        if (a.updateOnly) Log(L"/UPDATE: updating the installation in " + g.installDir);
+        if (!LoadComponents(g.installDir, a.components, a.hasComponents) && g.silent) {
+            Log(L"Exit code: 1");
+            CloseHandle(mutex);
+            if (g_log != INVALID_HANDLE_VALUE) CloseHandle(g_log);
+            CoUninitialize();
+            return 1;
+        }
+        if (!cfg.components.empty()) Log(L"Components: " + ComponentsSummary());
+        WaitForPid(a.waitPid);
 
         bool fallback = cfg.GetBool(L"CustomUIFallback", true);
         if (g.silent) {
@@ -2085,6 +3200,7 @@ int WINAPI wWinMain(HINSTANCE inst, HINSTANCE, PWSTR, int show) {
         }
         if (mutex) CloseHandle(mutex);
     }
+    if (!g.tmpDir.empty()) DeleteTree(g.tmpDir);
     Log(L"Exit code: " + std::to_wstring(rc));
     if (g_log != INVALID_HANDLE_VALUE) CloseHandle(g_log);
     CoUninitialize();

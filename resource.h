@@ -11,6 +11,8 @@
 #define IDD_PAGE_RUN        204
 #define IDD_PAGE_OPTIONS    205
 #define IDD_PAGE_WEBUI      206
+#define IDD_PAGE_COMPONENTS 207
+#define IDD_EDIT_COMPONENT  213
 
 // Web UI page
 #define IDC_WEBUI_DIR       1500
@@ -94,6 +96,9 @@
 #define IDC_E_SKIPSILENT    1435
 #define IDC_E_ASADMIN       1436
 #define IDC_E_DESC_LABEL    1437
+#define IDC_E_COMPONENTS    1438
+#define IDC_E_COMPMODE      1439
+#define IDC_E_COMPNOTE      1440
 
 // Menu commands
 #define ID_FILE_NEW         40001

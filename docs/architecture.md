@@ -83,29 +83,64 @@ data into slice files: `<name>-1.bin`, `<name>-2.bin`, … (2 GiB each, or
 are found by the name recorded at build time, or by the `.exe`'s current name
 if it was renamed (for example `Setup (1).exe`).
 
+### Identical files
+
+The builder hashes (SHA-256) every file that has the same size as another one.
+A file identical to an earlier one is written as a tar hard-link entry
+(type `1`) naming the earlier file, its target. Pax records carry two
+SetupBuilder keys:
+
+- `SB.target=1` on a target.
+- `SB.copy=1` on a link entry that must be copied rather than hard-linked. That
+  is always the case without `HardLinks=yes`, and otherwise for the exceptions
+  listed in project-file.md.
+
+The stub remembers where each target's content is on disk. If a target is not
+installed (deselected component, false `Check:`, kept `onlyifdoesntexist`
+file), its content is extracted to `{tmp}\shared` instead. A link entry then
+goes through the same component, `Check:` and backup steps as a file.
+Instead of being written, it is created with `CreateHardLinkW`, falling back to
+`CopyFileW`. A spare in `{tmp}` is always copied, so the file gets the
+permissions of its own folder. Later links then use that copy.
+
+Updates move every existing file into the backup folder before writing, so
+replacing one hard link never changes the others, and a rollback restores the
+links as they were.
+
 ## Installation (`DoInstall`)
 
-1. Create the install folder.
+1. Create the install folder. Delete `_setup_backup.<pid>` folders left by
+   setups that are no longer running.
 2. Read and verify chunks (CRC-32), decompress them, and feed a streaming
    tar extractor.
    - Paths with `..`, drive letters or `:` are rejected.
    - If a file is locked, the user gets **Retry/Cancel** (silent mode fails
      instead).
+   - An existing file is moved into the hidden `_setup_backup.<pid>` folder
+     before it is replaced (`BackupBeforeWrite`). The folder is inside the
+     install folder, so the move is a rename.
    - Modification times are restored.
-3. Create the selected shortcuts (`IShellLink`).
+3. Create the selected shortcuts (`IShellLink`). Existing ones are backed up
+   the same way.
 4. Write `uninstall.exe` and `uninstall.dat`, merging with an existing
-   `uninstall.dat` so that upgrades stay fully removable.
-5. **Point of no return.** Cancel is disabled from here on.
+   `uninstall.dat` so that upgrades stay fully removable. Entries of the
+   previous version inside the install folder that this version does not
+   install are noted as obsolete.
+5. **Point of no return.** Cancel is disabled from here on. The backups are
+   deleted, and the obsolete files and any folders left empty are removed and
+   dropped from `uninstall.dat` (`FinishUpdate`).
 6. Register in Settings > Apps.
 7. Run the `[Run]` entries.
 
 If any step before the point of no return fails or is cancelled, everything
-created so far is rolled back: new files, folders and shortcuts are deleted in
-reverse order.
+is rolled back:
+- New files, folders and shortcuts are deleted, in reverse order.
+- Replaced files are moved back from the backup folder.
 
 ## Registry use
 
-The only registry write is the standard uninstall key
+Apart from what the project asks for (`[Registry]`, `[Associations]`,
+`AddToPath`), the only registry write is the standard uninstall key
 `Software\Microsoft\Windows\CurrentVersion\Uninstall\<AppId>`. It goes under
 HKCU for per-user installs and under HKLM for elevated all-users installs, and
 holds:
@@ -128,6 +163,24 @@ entirely.
   itself)
 - `D<tab>path`: folders, removed if empty
 - `R<tab>HKCU\…`: the Settings > Apps key
+- `M<tab>user` or `M<tab>global`: the install scope. For `global`, the
+  uninstaller restarts itself with administrator rights
+- `C<tab>name\x1F1` (or `0`): whether each component was installed. Setup
+  reads this to preselect the components on an update; components it doesn't
+  list keep their default. Files and shortcuts of a component cleared during
+  an update are removed as obsolete, and its registry records are undone (see
+  `RemoveDeselected`)
+- Changes made after the point of no return. Value names and data are
+  separated from the key by `\x1F`:
+  - `K` (delete the key), `E` (delete the key if empty) and `V` (delete a
+    value), for `[Registry]`
+  - `O` (delete the key if its `shell\open\command` still points into the
+    install folder) and `A` (clear an extension's default if it is still our
+    ProgId), for `[Associations]`
+  - `N` (remove a folder from `PATH`)
+
+The uninstaller undoes these first: values, then key trees, then empty keys,
+deepest first. Then it removes the files.
 
 The uninstaller cannot delete itself while it is running, so it works in two
 stages:
