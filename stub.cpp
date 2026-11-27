@@ -2677,7 +2677,7 @@ static int DoUninstall() {
     for (auto& [type, path] : entries) {
         if (type == L'D') dirs.push_back(path);
         else if (type == L'R') regKeys.push_back(path);
-        else if (type == L'F') files.push_back(path);
+        else if (type == L'F' || type == L'W') files.push_back(path);  // W: written by the setup page
         else if (type != L'M') system.push_back({type, path});
     }
     if (!system.empty()) {

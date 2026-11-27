@@ -90,6 +90,41 @@ These work in both the installer and the uninstaller. Constants such as
 | `setup.pathExists(path)` | `{ exists, isDir, path }` |
 | `setup.deletePath(path, { recursive })` | Deletes a file, an empty folder, or a whole folder with `recursive: true`. Resolves `{ ok, existed, path, error? }`. Rejects relative paths, drive roots and well-known folders (Windows, Program Files, the user profile, AppData, Documents, Desktop, Start Menu, Temp, ...) |
 
+### Configuring the installed app
+
+To configure the app with what the user chose on the page, use these calls.
+For example, write a settings file or a registry value once installation has
+finished. Paths may start with constants (`{app}`, `{appdata}`, ...).
+
+| Call | Result |
+|---|---|
+| `setup.readTextFile(path)` | `{ ok, exists, text, path, error? }`. Reads UTF-8, UTF-16 (with BOM) or ANSI text; `text` is `null` when the file does not exist. Works at any time, also in the uninstaller |
+| `setup.writeTextFile(path, text, { append, encoding, uninstall })` | Writes `text`, creating the folders it needs. `encoding`: `"utf8"` (default, no BOM), `"utf8bom"` or `"utf16"`. `append: true` adds to the end. Resolves `{ ok, existed, path, error? }` |
+| `setup.getRegistryValue({ root, key, name })` | `{ ok, exists, type, data, error? }`. `type` is `"string"`, `"expandstring"`, `"dword"`, `"qword"`, `"multistring"` (`data` is an array) or `"other"`. Works at any time |
+| `setup.setRegistryValue({ root, key, name, type, data, uninstall })` | Creates the key if needed and sets the value. `type` as above (default `"string"`); numbers for `dword`/`qword` may be given as numbers or strings (`"0x10"`). Resolves `{ ok, existed, error? }` |
+
+- **Registry root:** `root` is `"HKCU"`, `"HKLM"` (all-users installations only) or
+  `"HKA"`, which is HKLM when installing for all users and HKCU otherwise. An
+  empty `name` is the key's default value. Keys are opened in the 64-bit view.
+- **When writing works:** `writeTextFile` and `setRegistryValue` work after a
+  successful installation (in the `done` event, or later on the finish page),
+  and not in the uninstaller. Collect the settings on earlier pages and write them
+  then.
+- **Uninstall:** by default (`uninstall: true`) the uninstaller removes what the
+  call created: a file that did not exist before (and folders it needed), or
+  a registry value that did not exist before (and keys left empty). Something
+  that already existed is changed but left in place. Use `uninstall: false` for
+  data that should stay. An update never deletes a file the page wrote, even if
+  it does not write it again.
+
+```js
+setup.on('done', async (r) => {
+  if (!r.success) return;
+  await setup.writeTextFile('{app}\\settings.json', JSON.stringify({ server, theme }, null, 2));
+  await setup.setRegistryValue({ root: 'HKA', key: 'Software\\MyApp', name: 'Language', data: lang });
+});
+```
+
 `setup.exec` options:
 
 | Option | Default | Meaning |

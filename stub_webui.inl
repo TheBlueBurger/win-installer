@@ -427,6 +427,10 @@ static const wchar_t kWebShim[] = LR"JS(
     expand: (text) => call('expand', { text }),
     pathExists: (path) => call('pathExists', { path }),
     deletePath: (path, options) => call('deletePath', Object.assign({}, options, { path })),
+    readTextFile: (path) => call('readTextFile', { path }),
+    writeTextFile: (path, text, options) => call('writeTextFile', Object.assign({}, options, { path, text: String(text) })),
+    getRegistryValue: (options) => call('getRegistryValue', options),
+    setRegistryValue: (options) => call('setRegistryValue', options),
     cancel: () => call('cancel'),
     finish: (options) => call('finish', options),
     close: () => call('close'),
@@ -591,6 +595,50 @@ static bool IsProtectedPath(const std::wstring& path) {
     return IEquals(NormalizePath(tmp), path);
 }
 
+// ---- setup.readTextFile / writeTextFile / getRegistryValue / setRegistryValue ----
+// Writing is allowed after a successful installation (the "done" event), when
+// uninstall.dat exists: what the page creates is recorded there, so the
+// uninstaller removes it. W records (files the page wrote) are deleted like F
+// records, but an update never treats them as obsolete.
+static bool WebMayWrite(const WebCmd& c, const wchar_t* what) {
+    if (gw.uninstallMode) { WebFail(c, std::wstring(what) + L" is not available in the uninstaller."); return false; }
+    if (!gw.done || !g.success) {
+        WebFail(c, std::wstring(what) + L" is available after a successful installation (in the \"done\" event).");
+        return false;
+    }
+    return true;
+}
+
+static void RecordInUninstallLog(const LogRecords& add) {
+    if (add.empty()) return;
+    std::wstring dat = g.installDir + L"\\uninstall.dat", err;
+    LogRecords entries;
+    ReadUninstallLog(dat, entries);
+    for (auto& r : add) {
+        bool have = false;
+        for (auto& e : entries) have |= e.first == r.first && IEquals(e.second, r.second);
+        if (!have) entries.push_back(r);
+    }
+    if (!WriteUninstallLog(dat, entries, err)) Log(L"Warning: " + err);
+}
+
+// An absolute path after expanding constants, or empty.
+static std::wstring WebFilePath(const std::wstring& raw) {
+    std::wstring p = ExpandConstants(raw);
+    bool absolute = (p.size() > 2 && iswalpha(p[0]) && p[1] == L':' && (p[2] == L'\\' || p[2] == L'/')) || p.rfind(L"\\\\", 0) == 0;
+    return absolute ? NormalizePath(p) : L"";
+}
+
+// "HKCU", "HKLM" or "HKA" (HKLM for all-users installations, else HKCU).
+static bool WebRegRoot(const std::wstring& name, HKEY& root, std::wstring& err) {
+    std::wstring n = Lower(Trim(name));
+    if (n == L"hkcu" || n == L"hkey_current_user") root = HKEY_CURRENT_USER;
+    else if (n == L"hklm" || n == L"hkey_local_machine") root = HKEY_LOCAL_MACHINE;
+    else if (n == L"hka") root = g.admin ? HKEY_LOCAL_MACHINE : HKEY_CURRENT_USER;
+    else { err = L"root must be HKCU, HKLM or HKA"; return false; }
+    return true;
+}
+
 static const wchar_t kExitPrompt[] =
     L"Setup is not complete. If you exit now, the program will not be installed.\n\n"
     L"You may run Setup again at another time to complete the installation.\n\nExit Setup?";
@@ -679,6 +727,169 @@ static void HandleWebCommand(WebCmd& c) {
         Log((gone ? L"Web UI deleted: " : L"Web UI could not delete: ") + p);
         WebReply(c, L"{\"ok\":" + JBool(gone) + L",\"existed\":true,\"path\":" + JStr(p) +
                         (gone ? L"" : L",\"error\":" + JStr(L"Some items could not be deleted (in use or access denied).")) + L"}");
+    } else if (cmd == L"readTextFile") {
+        std::wstring p = WebFilePath(c.args[L"path"].Text());
+        if (p.empty()) return WebFail(c, L"readTextFile needs an absolute path (or one starting with a constant such as {app})");
+        HANDLE h = CreateFileW(p.c_str(), GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE, nullptr, OPEN_EXISTING, 0, nullptr);
+        if (h == INVALID_HANDLE_VALUE) {
+            DWORD e = GetLastError();
+            bool missing = e == ERROR_FILE_NOT_FOUND || e == ERROR_PATH_NOT_FOUND;
+            return WebReply(c, L"{\"ok\":" + JBool(missing) + L",\"exists\":false,\"text\":null,\"path\":" + JStr(p) +
+                                   (missing ? L"" : L",\"error\":" + JStr(ErrText(e))) + L"}");
+        }
+        LARGE_INTEGER size = {};
+        GetFileSizeEx(h, &size);
+        if (size.QuadPart > (16 << 20)) { CloseHandle(h); return WebFail(c, L"readTextFile: the file is larger than 16 MB"); }
+        std::vector<BYTE> d((size_t)size.QuadPart);
+        DWORD got = 0;
+        BOOL ok = d.empty() || ReadFile(h, d.data(), (DWORD)d.size(), &got, nullptr);
+        CloseHandle(h);
+        if (!ok) return WebReply(c, L"{\"ok\":false,\"exists\":true,\"text\":null,\"path\":" + JStr(p) + L",\"error\":" + JStr(ErrText(GetLastError())) + L"}");
+        WebReply(c, L"{\"ok\":true,\"exists\":true,\"text\":" + JStr(DecodeText(d.data(), got)) + L",\"path\":" + JStr(p) + L"}");
+    } else if (cmd == L"writeTextFile") {
+        if (!WebMayWrite(c, L"writeTextFile")) return;
+        std::wstring p = WebFilePath(c.args[L"path"].Text());
+        if (p.empty()) return WebFail(c, L"writeTextFile needs an absolute path (or one starting with a constant such as {app})");
+        if (IsProtectedPath(p) || IEquals(p, g.installDir + L"\\uninstall.dat") || IEquals(p, g.installDir + L"\\uninstall.exe"))
+            return WebFail(c, L"writeTextFile refuses to write \"" + p + L"\"");
+        if (c.args[L"text"].t != JValue::kStr) return WebFail(c, L"writeTextFile: 'text' must be a string");
+        std::wstring enc = Lower(c.args[L"encoding"].Text(L"utf8"));
+        if (enc != L"utf8" && enc != L"utf8bom" && enc != L"utf16") return WebFail(c, L"writeTextFile: encoding must be utf8, utf8bom or utf16");
+        bool append = c.args[L"append"].t == JValue::kBool && c.args[L"append"].b;
+        bool track = !(c.args[L"uninstall"].t == JValue::kBool && !c.args[L"uninstall"].b);
+        bool existed = Exists(p);
+        std::vector<std::wstring> made;
+        DWORD e = 0;
+        if (!EnsureDir(ParentDir(p), &made, e))
+            return WebReply(c, L"{\"ok\":false,\"path\":" + JStr(p) + L",\"error\":" + JStr(L"Unable to create the folder: " + ErrText(e)) + L"}");
+        std::string bytes;
+        const std::wstring& text = c.args[L"text"].s;
+        bool bom = !(append && existed);  // a byte order mark only at the start of a file
+        if (enc == L"utf16") {
+            if (bom) bytes = "\xFF\xFE";
+            bytes.append((const char*)text.data(), text.size() * sizeof(wchar_t));
+        } else {
+            if (enc == L"utf8bom" && bom) bytes = "\xEF\xBB\xBF";
+            bytes += WideToUtf8(text);
+        }
+        if (existed) SetFileAttributesW(p.c_str(), FILE_ATTRIBUTE_NORMAL);
+        HANDLE h = CreateFileW(p.c_str(), append ? FILE_APPEND_DATA : GENERIC_WRITE, 0, nullptr, append ? OPEN_ALWAYS : CREATE_ALWAYS,
+                               FILE_ATTRIBUTE_NORMAL, nullptr);
+        if (h == INVALID_HANDLE_VALUE)
+            return WebReply(c, L"{\"ok\":false,\"path\":" + JStr(p) + L",\"error\":" + JStr(ErrText(GetLastError())) + L"}");
+        DWORD w = 0;
+        BOOL ok = bytes.empty() || WriteFile(h, bytes.data(), (DWORD)bytes.size(), &w, nullptr);
+        DWORD we = GetLastError();
+        CloseHandle(h);
+        if (!ok) return WebReply(c, L"{\"ok\":false,\"path\":" + JStr(p) + L",\"error\":" + JStr(ErrText(we)) + L"}");
+        Log(L"Web UI wrote: " + p);
+        if (track) {  // a file this write created, and the folders it needed, go with the app
+            LogRecords add;
+            if (!existed) add.push_back({L'W', p});
+            for (auto& d : made) add.push_back({L'D', d});
+            RecordInUninstallLog(add);
+        }
+        WebReply(c, L"{\"ok\":true,\"existed\":" + JBool(existed) + L",\"path\":" + JStr(p) + L"}");
+    } else if (cmd == L"getRegistryValue") {
+        HKEY root;
+        std::wstring err, key = ExpandConstants(c.args[L"key"].Text()), name = ExpandConstants(c.args[L"name"].Text());
+        if (!WebRegRoot(c.args[L"root"].Text(), root, err)) return WebFail(c, L"getRegistryValue: " + err);
+        if (key.empty()) return WebFail(c, L"getRegistryValue: 'key' is required");
+        HKEY k;
+        LSTATUS s = RegOpenKeyExW(root, key.c_str(), 0, KEY_READ | KEY_WOW64_64KEY, &k);
+        if (s != ERROR_SUCCESS)
+            return WebReply(c, L"{\"ok\":" + JBool(s == ERROR_FILE_NOT_FOUND) + L",\"exists\":false,\"type\":null,\"data\":null" +
+                                   (s == ERROR_FILE_NOT_FOUND ? L"" : L",\"error\":" + JStr(ErrText((DWORD)s))) + L"}");
+        DWORD type = 0, size = 0;
+        s = RegQueryValueExW(k, name.c_str(), nullptr, &type, nullptr, &size);
+        std::vector<BYTE> d(size + 4);
+        if (s == ERROR_SUCCESS) s = RegQueryValueExW(k, name.c_str(), nullptr, &type, d.data(), &size);
+        RegCloseKey(k);
+        if (s != ERROR_SUCCESS)
+            return WebReply(c, L"{\"ok\":" + JBool(s == ERROR_FILE_NOT_FOUND) + L",\"exists\":false,\"type\":null,\"data\":null" +
+                                   (s == ERROR_FILE_NOT_FOUND ? L"" : L",\"error\":" + JStr(ErrText((DWORD)s))) + L"}");
+        std::wstring t, v;
+        const wchar_t* ws = (const wchar_t*)d.data();
+        size_t wn = size / sizeof(wchar_t);
+        if (type == REG_SZ || type == REG_EXPAND_SZ) {
+            std::wstring str(ws, wn);
+            while (!str.empty() && str.back() == L'\0') str.pop_back();
+            t = type == REG_SZ ? L"string" : L"expandstring";
+            v = JStr(str);
+        } else if (type == REG_DWORD && size >= 4) {
+            t = L"dword";
+            v = std::to_wstring(*(const DWORD*)d.data());
+        } else if (type == REG_QWORD && size >= 8) {
+            t = L"qword";
+            v = std::to_wstring(*(const ULONGLONG*)d.data());
+        } else if (type == REG_MULTI_SZ) {
+            t = L"multistring";
+            v = L"[";
+            for (size_t i = 0; i < wn && ws[i];) {
+                std::wstring part(ws + i);
+                v += (v.size() > 1 ? L"," : L"") + JStr(part);
+                i += part.size() + 1;
+            }
+            v += L"]";
+        } else {
+            t = L"other";
+            v = L"null";
+        }
+        WebReply(c, L"{\"ok\":true,\"exists\":true,\"type\":" + JStr(t) + L",\"data\":" + v + L"}");
+    } else if (cmd == L"setRegistryValue") {
+        if (!WebMayWrite(c, L"setRegistryValue")) return;
+        HKEY root;
+        std::wstring err, key = ExpandConstants(c.args[L"key"].Text()), name = ExpandConstants(c.args[L"name"].Text());
+        if (!WebRegRoot(c.args[L"root"].Text(), root, err)) return WebFail(c, L"setRegistryValue: " + err);
+        while (!key.empty() && (key.back() == L'\\' || key.front() == L'\\')) key.erase(key.back() == L'\\' ? key.size() - 1 : 0, 1);
+        if (key.empty()) return WebFail(c, L"setRegistryValue: 'key' is required");
+        if (root == HKEY_LOCAL_MACHINE && !g.admin)
+            return WebFail(c, L"setRegistryValue: HKLM needs an installation for all users (use HKA to follow the install scope)");
+        std::wstring tn = Lower(c.args[L"type"].Text(L"string"));
+        DWORD type = tn == L"string" ? REG_SZ : tn == L"expandstring" ? REG_EXPAND_SZ : tn == L"dword" ? REG_DWORD
+                   : tn == L"qword" ? REG_QWORD : tn == L"multistring" ? REG_MULTI_SZ : 0;
+        if (!type) return WebFail(c, L"setRegistryValue: type must be string, expandstring, dword, qword or multistring");
+        const JValue& dv = c.args[L"data"];
+        std::wstring data;
+        if (type == REG_MULTI_SZ) {
+            if (dv.t != JValue::kArr) return WebFail(c, L"setRegistryValue: a multistring needs 'data' as an array of strings");
+            for (auto& part : dv.a) data += (data.empty() ? L"" : L"\x1E") + part.Text();  // SetRegValue's separator
+        } else if (dv.t == JValue::kNum) {
+            if (dv.n < 0 || dv.n != (double)(ULONGLONG)dv.n) return WebFail(c, L"setRegistryValue: numbers must be whole and not negative");
+            data = std::to_wstring((ULONGLONG)dv.n);
+        } else if (dv.t == JValue::kStr) {
+            data = dv.s;
+        } else {
+            return WebFail(c, L"setRegistryValue: 'data' is required");
+        }
+        bool track = !(c.args[L"uninstall"].t == JValue::kBool && !c.args[L"uninstall"].b);
+        // Which levels of the key are new, so the uninstaller can remove them once empty.
+        std::vector<std::wstring> newKeys;
+        {
+            std::wstring path;
+            for (auto& part : Split(key, L'\\')) {
+                path += (path.empty() ? L"" : L"\\") + part;
+                HKEY t;
+                if (RegOpenKeyExW(root, path.c_str(), 0, KEY_READ | KEY_WOW64_64KEY, &t) == ERROR_SUCCESS) RegCloseKey(t);
+                else newKeys.push_back(path);
+            }
+        }
+        HKEY k;
+        LSTATUS s = RegCreateKeyExW(root, key.c_str(), 0, nullptr, 0, KEY_READ | KEY_WRITE | KEY_WOW64_64KEY, nullptr, &k, nullptr);
+        if (s != ERROR_SUCCESS) return WebReply(c, L"{\"ok\":false,\"error\":" + JStr(ErrText((DWORD)s)) + L"}");
+        bool existed = RegQueryValueExW(k, name.c_str(), nullptr, nullptr, nullptr, nullptr) == ERROR_SUCCESS;
+        bool ok = SetRegValue(k, name, type, data, err);
+        RegCloseKey(k);
+        if (!ok) return WebReply(c, L"{\"ok\":false,\"error\":" + JStr(err) + L"}");
+        std::wstring where = RootName(root) + L"\\" + key;
+        Log(L"Web UI registry: " + where + L"\\" + (name.empty() ? L"(Default)" : name));
+        if (track) {  // a value or keys this call created go with the app
+            LogRecords add;
+            if (!existed) add.push_back({L'V', where + L"\x1F" + name});
+            for (auto& nk : newKeys) add.push_back({L'E', RootName(root) + L"\\" + nk});
+            RecordInUninstallLog(add);
+        }
+        WebReply(c, L"{\"ok\":true,\"existed\":" + JBool(existed) + L"}");
     } else if (cmd == L"install") {
         if (gw.uninstallMode) return WebFail(c, L"install() is not available in the uninstaller.");
         if (g.installing || gw.done) return WebFail(c, L"Setup has already started.");

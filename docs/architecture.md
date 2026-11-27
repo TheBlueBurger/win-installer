@@ -161,6 +161,10 @@ entirely.
 
 - `F<tab>path`: files (including shortcuts, `uninstall.exe` and the list
   itself)
+- `W<tab>path`: files the setup page created with `setup.writeTextFile`.
+  They are removed like `F`, but an update never treats them as obsolete. The
+  page's `setRegistryValue` adds `V` and `E` records. These are appended to the
+  list after installation (`RecordInUninstallLog`)
 - `D<tab>path`: folders, removed if empty
 - `R<tab>HKCU\…`: the Settings > Apps key
 - `M<tab>user` or `M<tab>global`: the install scope. For `global`, the
