@@ -43,6 +43,9 @@ CustomUIFallback=yes            ; yes: use the classic UI if WebView2 is unavail
   `exec` and `deletePath`, so whoever controls that site controls the setup.
   Messages to setup are accepted only from `https://setup.local/`.
 * Silent installs (`/S`) never show any UI.
+* WebView2 asks for `favicon.ico`, so `/LOG` shows `Web UI: file not found:
+  favicon.ico` unless the folder has one. That line is harmless. To avoid it,
+  add `<link rel="icon" href="data:,">` to the page.
 * Command-line switches for testing: `/WEBDEVTOOLS` enables F12 developer
   tools and the right-click menu; `/NATIVEUI` forces the classic wizard
   (only when the fallback is allowed); `/LOG="file"` also records page

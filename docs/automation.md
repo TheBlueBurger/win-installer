@@ -48,7 +48,8 @@ project defines. To keep test runs from touching anything real:
   that only a person can approve.
 - Always pass `/LOG="file"`. In silent mode it is the only place that says why
   an installation failed. It also records `Check:` results, each file written,
-  and web UI script errors.
+  and web UI script errors. The uninstaller's log lists each file, folder and
+  registry entry it removed, and anything it could not remove.
 - Remove the test install with `"<install folder>\uninstall.exe" /S`. It
   returns once the app has been removed, with exit code `0` (removed), `1`
   (failed or some items could not be removed) or `2` (cancelled).
@@ -160,18 +161,21 @@ function Invoke-Js($c, [string]$Expr) {
 A test run with it:
 
 ```powershell
-$env:WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS = '--remote-debugging-port=9333'
-$p = Start-Process "Output\MyAppTestSetup.exe" -ArgumentList "/LOG=`"$scratch\web.log`"" -PassThru
-$env:WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS = $null
+# The DevTools variable is set only for this setup process, not for the session.
+$psi = [Diagnostics.ProcessStartInfo]::new((Resolve-Path "Output\MyAppTestSetup.exe").Path, "/LOG=`"$scratch\web.log`"")
+$psi.UseShellExecute = $false
+$psi.Environment['WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS'] = '--remote-debugging-port=9333'
+$p = [Diagnostics.Process]::Start($psi)
 $c = Connect-Cdp 9333
 # The page may still be loading: wait until the API is there.
 while (-not (Invoke-Js $c "typeof setup !== 'undefined'")) { Start-Sleep -Milliseconds 200 }
 
 Invoke-Js $c "JSON.stringify(setup.info)"                       # what the page sees
+$dir = ("$scratch\app" | ConvertTo-Json)                        # a JavaScript string literal, quotes and \\ included
 $done = Invoke-Js $c @"
 new Promise(res => {
   setup.on('done', d => res(JSON.stringify(d)));
-  setup.install({ dir: '$("$scratch\app".Replace('\','\\'))' }).then(r => { if (!r.ok) res(JSON.stringify(r)); });
+  setup.install({ dir: $dir }).then(r => { if (!r.ok) res(JSON.stringify(r)); });
 })
 "@
 $done                                                           # { success, error, warnings, postInstall, ... }

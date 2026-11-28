@@ -215,9 +215,9 @@ runs when the user clicks Finish.
 | Flag | Applies to | Meaning |
 |---|---|---|
 | `postinstall` | | Finish-page checkbox instead of running during installation |
-| `unchecked` | postinstall | The checkbox starts unchecked |
-| `skipifsilent` | postinstall | Do not run in silent mode (by default silent installs run checked entries) |
-| `runascurrentuser` | postinstall | Keep administrator rights. By default, elevated setups start post-install programs as the original (non-elevated) user |
+| `unchecked` | postinstall | The checkbox starts unchecked. A silent install does not run the entry either |
+| `skipifsilent` | postinstall | Do not run in silent mode. Without it, a silent install runs every entry that is not `unchecked` |
+| `runascurrentuser` | postinstall | Keep administrator rights. By default, elevated setups start post-install programs as the original (non-elevated) user, and do not start them at all if that is not possible |
 | `nowait` | during install | Do not wait for the program to finish |
 | `runasoriginaluser` | during install + `nowait` | Start it without administrator rights |
 | `hidewindow` | both | Start the program hidden |

@@ -3698,7 +3698,10 @@ int WINAPI wWinMain(HINSTANCE inst, HINSTANCE, PWSTR, int show) {
     g.noRun = a.noRun;
     InitializeCriticalSection(&g_logCs);
     if (!a.log.empty()) {
-        g_log = CreateFileW(a.log.c_str(), FILE_APPEND_DATA, FILE_SHARE_READ, nullptr, OPEN_ALWAYS, 0, nullptr);
+        // Shared for writing: the uninstaller's temporary copy appends to the
+        // same log while stage 1 still has it open (it waits for the result).
+        // Appends from several processes do not overwrite each other.
+        g_log = CreateFileW(a.log.c_str(), FILE_APPEND_DATA, FILE_SHARE_READ | FILE_SHARE_WRITE, nullptr, OPEN_ALWAYS, 0, nullptr);
         Log(L"Setup started: " + g.appName + L" " + g.appVersion + (g.elevated ? L" (elevated)" : L""));
     }
 
