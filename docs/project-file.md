@@ -38,7 +38,7 @@ Errors are reported with their line number, for example
 | `PrivilegesRequired` | | Older form of `InstallScope`: `lowest` = `user`, `admin` = `global`. Used only when `InstallScope` is not set |
 | `MinVersion` | | Lowest Windows version, such as `10.0.19041` (Windows 10 2004) or `10.0.22000` (Windows 11). On older versions setup says so and exits with code 1 |
 | `AddToPath` | | Folders to add to `PATH`, separated by `;`, such as `{app}\bin`. Goes into the user's `PATH`, or the system `PATH` for all-users installs. Removed again on uninstall |
-| `OutputFile` | `Output\<AppName>Setup.exe` | Where the installer is written |
+| `OutputFile` | `Output\<AppName>Setup.exe` | Where the installer is written. A relative path is relative to the project file, like every path in a project. The folder is created if needed |
 | `LicenseFile` | | `.txt` (UTF-8/UTF-16/ANSI) or `.rtf` shown on a License Agreement page the user must accept |
 | `InfoBeforeFile` | | `.txt` or `.rtf` shown on an Information page |
 | `SetupIcon` | Windows "software installer" icon | `.ico` file for the installer, the uninstaller and the wizard |
@@ -254,6 +254,12 @@ Root: HKCU; Subkey: "Software\My Company\My App"; ValueType: dword; ValueName: "
 | `Flags` | `uninsdeletekey`: delete the whole key on uninstall. `uninsdeletekeyifempty`: delete it if it is empty then. `uninsdeletevalue`: delete the value. `createvalueifdoesntexist`: don't replace an existing value |
 | `Components` | Write it only with these [components](#components) |
 | `Check` | Write it only if this [condition](#conditions-check) is true |
+
+An entry without `ValueName` and `ValueData` only creates the key. Use one, as
+in the first line above, to give a key its own uninstall flag: for example
+`uninsdeletevalue` on each value plus a key-only entry with
+`uninsdeletekeyifempty`, so the key goes too unless something else has put
+values in it.
 
 Registry entries are written after the files, once the installation can no
 longer be rolled back. Without an `unins…` flag, they stay after uninstall.

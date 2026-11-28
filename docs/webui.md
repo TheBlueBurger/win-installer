@@ -27,6 +27,14 @@ CustomUIFallback=yes            ; yes: use the classic UI if WebView2 is unavail
   WebView2 code, so it is smaller (about 160 KB each).
 * `UseCustomUI=no` (the **Use a web UI** checkbox in SetupBuilder) turns both
   web UIs off without clearing the folder settings.
+* The build log says which runtime each program got:
+  - `Installer web UI: N file(s), … (falls back to the classic UI)`: the page
+    was packed, and `CustomUIFallback=yes`. With `no` it says `(WebView2
+    required, no fallback)`.
+  - `Installer runtime: classic UI only (no WebView2)` or `Uninstaller
+    runtime: …`: that program has no web UI, so it was built without WebView2.
+    This is expected when only one of `CustomUI` and `UninstallCustomUI` is
+    set.
 * Every file in the folder is compressed into the installer and served from
   memory at `https://setup.local/`. Use relative URLs (`style.css`,
   `img/logo.png`). External links open in the user's browser.

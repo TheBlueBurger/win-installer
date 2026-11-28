@@ -178,7 +178,7 @@ $done                                                           # { success, err
 $shot = Send-Cdp $c 'Page.captureScreenshot' @{ format = 'png' }
 [IO.File]::WriteAllBytes("$scratch\finish.png", [Convert]::FromBase64String($shot.result.data))
 Invoke-Js $c "setup.finish({ run: [] })" | Out-Null             # close without running anything
-$p.WaitForExit()
+if (-not $p.WaitForExit(30000)) { Stop-Process -Id $p.Id -Force }  # a page that did not close: stop it by ID
 ```
 
 Notes:
@@ -191,7 +191,8 @@ Notes:
 - `setup.install` resolves as soon as installation has started. The result
   comes with the `done` event, as above.
 - A page that never calls `setup.finish()` or `setup.close()` keeps setup
-  running. Stop the process at the end of a test.
+  running. Stop it at the end of a test by its process ID, as above, never by
+  name: other setups may be running.
 - `/WEBDEVTOOLS` enables F12 and the context menu for people. A script does
   not need it.
 - `/LOG` also records each file the page loaded, `setup.log()` lines and
