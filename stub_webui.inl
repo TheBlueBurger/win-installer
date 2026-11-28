@@ -2,7 +2,7 @@
 // Included by stub.cpp; shares its globals (g, cfg, g_st, ...) and helpers.
 //
 // The page is served from the WEBUI resource at https://setup.local/ and talks
-// to setup through window.setup (see WEBUI.md). All install logic is the same
+// to setup through window.setup (see docs/webui.md). All install logic is the same
 // code the native wizard uses.
 
 using Microsoft::WRL::Callback;

@@ -29,7 +29,7 @@ Exit codes: 0 success, 1 failed, 2 cancelled, 3 not installed (/UPDATE).
 
 Web user interfaces
 -------------------
-WEBUI.md describes the window.setup API available to custom installer and
+docs\webui.md describes the window.setup API available to custom installer and
 uninstaller pages. Examples\webui and Examples\uninstallui are complete
 starting points.
 

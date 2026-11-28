@@ -195,7 +195,7 @@ BEGIN
     CONTROL         "Fall &back to the classic UI when WebView2 is not available", IDC_WEBUI_FALLBACK, "Button", BS_AUTOCHECKBOX | WS_TABSTOP, 10, 147, 420, 10
     LTEXT           "Otherwise setup says the WebView2 Runtime is required and offers to download it.", -1, 22, 158, 410, 9
     LTEXT           "Pages can also run commands, expand {app}-style paths and delete leftover data (setup.exec, setup.expand, setup.deletePath).", -1, 10, 172, 425, 9
-    LTEXT           "Test with /WEBDEVTOOLS (F12) or /NATIVEUI. API: WEBUI.md. Examples: example\\webui and example\\uninstallui.", -1, 10, 185, 425, 9
+    LTEXT           "Test with /WEBDEVTOOLS (F12) or /NATIVEUI. API: docs\\webui.md. Examples: example\\webui and example\\uninstallui.", -1, 10, 185, 425, 9
 END
 
 // ---------------------------------------------------------------------------

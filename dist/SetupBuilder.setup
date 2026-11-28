@@ -27,7 +27,7 @@ CustomUIFallback=yes
 [Files]
 Source: "..\SetupBuilder.exe"; DestDir: "{app}"
 Source: "..\SetupBuilderCmd.exe"; DestDir: "{app}"
-Source: "..\WEBUI.md"; DestDir: "{app}"
+Source: "..\docs\*.md"; DestDir: "{app}\docs"
 Source: "README.txt"; DestDir: "{app}"
 Source: "THIRD-PARTY-NOTICES.txt"; DestDir: "{app}"
 Source: "..\LICENSE"; DestDir: "{app}"

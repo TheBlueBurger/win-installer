@@ -60,7 +60,7 @@ AppId=ExampleSoftware.Counter
 ; Optional support link shown in Settings > Apps
 ;AppURL=https://example.com
 ; Optional HTML/CSS/JS user interface instead of this classic wizard
-; (see CounterWeb.setup, webui\ and ..\WEBUI.md):
+; (see CounterWeb.setup, webui\ and ..\docs\webui.md):
 ;CustomUI=webui
 ;CustomUISize=760x500
 ;CustomUIFallback=yes

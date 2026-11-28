@@ -50,7 +50,7 @@ Errors are reported with their line number, for example
 | `Uninstaller` | `yes` | Create `uninstall.exe` and `uninstall.dat` in the install folder |
 | `CreateUninstallRegKey` | `yes` | Register in Settings > Apps (needs `Uninstaller=yes`) |
 | `UseCustomUI` | `yes` | `no` turns the web UI off: `CustomUI` and `UninstallCustomUI` are ignored, and both programs are built with the classic UI only, without WebView2 |
-| `CustomUI` | | Folder containing `index.html`: a custom installer UI ([WEBUI.md](../WEBUI.md)) |
+| `CustomUI` | | Folder containing `index.html`: a custom installer UI ([webui.md](webui.md)) |
 | `CustomUISize` | `640x460` | Web UI window size (client area at 100% scaling) |
 | `UninstallCustomUI` | | Folder containing `index.html`: a custom uninstaller UI |
 | `UninstallCustomUISize` | `CustomUISize` | Uninstaller window size |

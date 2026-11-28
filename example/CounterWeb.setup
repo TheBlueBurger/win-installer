@@ -1,4 +1,4 @@
-; Counter, packaged with a custom HTML user interface (see webui\ and WEBUI.md).
+; Counter, packaged with a custom HTML user interface (see webui\ and ..\docs\webui.md).
 ; Everything else is identical to Counter.setup.
 
 [Setup]

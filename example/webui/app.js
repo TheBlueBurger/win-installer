@@ -1,5 +1,5 @@
 // Example web UI for SetupBuilder. Everything setup knows is in setup.info;
-// actions go through setup.* (see WEBUI.md next to SetupBuilder.exe).
+// actions go through setup.* (see docs\webui.md in the SetupBuilder folder).
 'use strict';
 
 const S = window.setup;
