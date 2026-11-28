@@ -13,6 +13,7 @@
 #define WIN32_LEAN_AND_MEAN
 #endif
 #include <windows.h>
+#include <bcrypt.h>
 #include <cstdint>
 #include <cstring>
 #include <cwctype>
@@ -40,7 +41,7 @@ namespace sp {
 // ---------------------------------------------------------------------------
 #pragma pack(push, 1)
 struct PayloadFooter {
-    char magic[8];         // "SPKFOOT3"
+    char magic[8];         // "SPKFOOT4"
     uint32_t algorithm;    // 0 = stored, otherwise COMPRESS_ALGORITHM_*
     uint32_t chunkCount;
     uint64_t rawSize;      // total size of the tar stream
@@ -55,11 +56,19 @@ struct ChunkInfo {
     uint32_t rawSize;
     uint32_t stored;       // 1 = chunk kept uncompressed (did not shrink)
     uint32_t crc32;        // CRC-32 of the chunk's bytes as stored in the file
+    // SHA-256 of the same bytes. The table is inside the .exe, so a signature
+    // on the .exe also protects slice files (which it does not cover itself).
+    uint8_t sha256[32];
 };
 #pragma pack(pop)
 static_assert(sizeof(PayloadFooter) % 8 == 0, "footer must keep 8-byte alignment for signing");
 
-constexpr char kFooterMagic[8] = {'S', 'P', 'K', 'F', 'O', 'O', 'T', '3'};
+constexpr char kFooterMagic[8] = {'S', 'P', 'K', 'F', 'O', 'O', 'T', '4'};
+
+// SHA-256 of a buffer (Windows 10 and later: no algorithm handle to open).
+inline bool Sha256(const void* p, size_t n, uint8_t out[32]) {
+    return n <= 0xFFFFFFFFu && BCryptHash(BCRYPT_SHA256_ALG_HANDLE, nullptr, 0, (PUCHAR)p, (ULONG)n, out, 32) == 0;
+}
 constexpr uint64_t kMaxExeSize = 0xFFFFFFFFull;          // Windows will not start a 4 GiB .exe
 constexpr uint64_t kExeReserve = 16ull << 20;             // room for chunk table, footer and a signature
 constexpr uint64_t kDefaultSliceSize = 2048ull << 20;     // 2 GiB slice files by default

@@ -111,16 +111,29 @@ private:
         std::vector<std::wstring> args;
         Skip();
         if (i_ < s_.size() && s_[i_] == L'(') {
-            size_t close = s_.find(L')', i_);
-            if (close == std::wstring::npos) return Error(L"missing \")\" after " + w);
-            std::wstring inner = s_.substr(i_ + 1, close - i_ - 1);
-            i_ = close + 1;
-            if (!Trim(inner).empty())
-                for (auto& a : Split(inner, L',')) {
-                    std::wstring t = Trim(a);
-                    if (t.size() >= 2 && t.front() == L'"' && t.back() == L'"') t = t.substr(1, t.size() - 2);
-                    args.push_back(t);
-                }
+            // Commas and parentheses inside quotes belong to the argument, and
+            // unquoted parentheses must balance: fileexists({pf32}\App (x86)\a.exe).
+            std::wstring cur;
+            bool quoted = false, closed = false, any = false;
+            int depth = 0;
+            auto push = [&]() {
+                std::wstring t = Trim(cur);
+                if (t.size() >= 2 && t.front() == L'"' && t.back() == L'"') t = t.substr(1, t.size() - 2);
+                args.push_back(t);
+                cur.clear();
+            };
+            for (++i_; i_ < s_.size(); ++i_) {
+                wchar_t ch = s_[i_];
+                if (ch == L'"') quoted = !quoted;
+                else if (!quoted && ch == L'(') ++depth;
+                else if (!quoted && ch == L')') {
+                    if (depth == 0) { closed = true; ++i_; break; }
+                    --depth;
+                } else if (!quoted && ch == L',' && depth == 0) { push(); any = true; continue; }
+                cur += ch;
+            }
+            if (!closed) return Error(L"missing \")\" after " + w);
+            if (any || !Trim(cur).empty()) push();
         }
         const CondFunc* f = nullptr;
         for (auto& c : kCondFuncs)

@@ -81,6 +81,16 @@ With `preferuser` and `preferglobal`:
 The uninstaller asks for administrator rights only when it removes an
 all-users installation.
 
+An all-users installation outside Program Files (`C:\Tools\MyApp`, say) gets
+the same protection as Program Files. Only Administrators and SYSTEM can
+change the folder; users can read and run its files. Otherwise any user could
+replace `uninstall.exe` or edit `uninstall.dat`, and an administrator would
+later run those with full rights. Setup changes the folder's permissions only
+if it created the folder, or the folder is empty, or it already holds an
+installation of the app. A folder that already has other files keeps its
+permissions, and the log notes this. As in Program Files, the app cannot write
+to its own folder then; keep settings in `{autoappdata}` or `{localappdata}`.
+
 ## `[Components]`
 
 Optional or required parts that the user picks on a **Select Components**
@@ -182,7 +192,7 @@ Shortcuts are listed in `uninstall.dat` and removed on uninstall.
 | `Description` | Status text while it runs, or the checkbox text for `postinstall` entries |
 | `Flags` | See below |
 | `Components` | Run it only with these [components](#components) |
-| `Check` | Run the entry only if this [condition](#conditions-check) is true. For `postinstall` entries it also decides whether the checkbox is shown |
+| `Check` | Run the entry only if this [condition](#conditions-check) is true. For `postinstall` entries it also decides whether the checkbox is shown; it is evaluated after the files are installed, so `fileexists({app}\x.exe)` works |
 
 Without `postinstall`, an entry runs **during installation** after the files,
 shortcuts and uninstaller are in place, and setup waits for it to finish.
@@ -291,7 +301,9 @@ install for all users show their own UAC prompt in a per-user setup.
 ## Conditions (`Check`)
 
 `Check:` takes an expression combining these functions with `and`, `or`,
-`not` and parentheses. Arguments may be quoted, and paths may use
+`not` and parentheses. Arguments are separated by commas and may be quoted;
+quote an argument that contains a comma. Parentheses inside an argument are
+fine if they are balanced (`{pf32}\App (x86)\a.exe`) or quoted. Paths may use
 [constants](#constants). SetupBuilder checks the syntax when building.
 
 | Function | True when |
@@ -322,7 +334,7 @@ Available in `DefaultDirName`, `[Shortcuts]`, `[Run]`, `[UninstallRun]`,
 |---|---|
 | `{app}` | The install folder |
 | `{src}` | Folder containing the installer |
-| `{tmp}` | A private temporary folder, deleted when setup exits |
+| `{tmp}` | A private temporary folder, deleted when setup exits. When setup runs with administrator rights, only administrators can change it, so a program setup copies there and then runs cannot be swapped |
 | `{win}`, `{sys}` | `C:\Windows`, `C:\Windows\System32` |
 | `{pf}`, `{pf32}` | `C:\Program Files`, `C:\Program Files (x86)` |
 | `{userpf}` | `%LOCALAPPDATA%\Programs` (per-user programs) |

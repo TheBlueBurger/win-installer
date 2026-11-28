@@ -63,7 +63,7 @@ Resources have 32-bit sizes and are mapped into memory, so the payload is
 [optional Authenticode certificate table]
 ```
 
-`PayloadFooter` (magic `SPKFOOT3`) records:
+`PayloadFooter` (magic `SPKFOOT4`) records:
 
 - the compression algorithm
 - the chunk count
@@ -71,8 +71,11 @@ Resources have 32-bit sizes and are mapped into memory, so the payload is
 - the offsets of the data and the table
 - slice information
 
-Each `ChunkInfo` holds the compressed and raw sizes, a "stored" flag and a
-CRC-32. The stub finds the footer at the end of its own file. If the file is
+Each `ChunkInfo` holds the compressed and raw sizes, a "stored" flag, a
+CRC-32 and a SHA-256 of the chunk as stored. The table is part of the `.exe`,
+so an Authenticode signature on the `.exe` also vouches for slice files, which
+it does not cover itself: a chunk whose SHA-256 does not match stops the
+installation. The stub finds the footer at the end of its own file. If the file is
 Authenticode-signed, it finds the footer just before the certificate table,
 using the PE security directory.
 
@@ -137,6 +140,32 @@ is rolled back:
 - New files, folders and shortcuts are deleted, in reverse order.
 - Replaced files are moved back from the backup folder.
 
+## Running with administrator rights
+
+Setups often start from Downloads and then run elevated, so the stub trusts
+nothing that a program without administrator rights could have changed:
+
+- **DLLs.** DLLs that are not KnownDLLs (`version`, `cabinet`, `comctl32`,
+  `msimg32`, `dwmapi`, `bcrypt`) are delay-loaded. The first thing `wWinMain`
+  does is `SetDefaultDllDirectories(LOAD_LIBRARY_SEARCH_SYSTEM32)`, so a DLL
+  with one of those names next to the setup is never loaded. The builders do
+  the same.
+- **Temporary folders.** `{tmp}`, the uninstaller's temporary copy and the
+  WebView2 data folder are new folders in `%TEMP%` (`PrivateTempDir`). When
+  elevated, only SYSTEM and Administrators can change them. Setup keeps a
+  handle open on each, without `FILE_SHARE_DELETE`, so the folder cannot be
+  renamed and replaced until setup deletes it.
+- **Deleting folders.** `DeleteTree` removes a junction or symbolic link
+  itself, never what it points to. Leftover WebView2 folders of crashed setups
+  are locked the same way before they are deleted, and when elevated only
+  folders an elevated setup created are deleted.
+- **The install folder.** An all-users installation outside Program Files gets
+  a protected ACL: Administrators and SYSTEM full control, users read and run
+  (`SecureInstallDir`). This protects `uninstall.exe` and `uninstall.dat`,
+  which the elevated uninstaller trusts.
+- **The web UI.** Messages are accepted only when WebView2 reports the
+  `https://setup.local` origin, and are ignored when it cannot report one.
+
 ## Registry use
 
 Apart from what the project asks for (`[Registry]`, `[Associations]`,
@@ -190,15 +219,16 @@ The uninstaller cannot delete itself while it is running, so it works in two
 stages:
 
 1. `uninstall.exe` (in the install folder) asks for confirmation, unless a web
-   UI will do that. It then copies itself to `%TEMP%`, starts the copy with
+   UI will do that. It then copies itself to a private folder in `%TEMP%`
+   (`uninst-<pid>-<n>\uninstall.exe`), starts the copy with
    `/UNINSTALLDIR=… /WAITPID=…`, and exits.
 2. The temporary copy waits for stage 1 to exit and shows the web UI (or the
    classic message boxes). It runs `[UninstallRun]`, deletes the files, then
    the folders deepest first, then the registry key. The key is deleted only
    if its `UninstallString` still points at this installation.
 3. As its very last action, after any message box has closed, the temporary
-   copy starts a hidden `cmd` that deletes it a couple of seconds after it
-   exits.
+   copy starts a hidden `cmd` that deletes it and its folder a couple of
+   seconds after it exits.
 
 ## Web UI hosting (`stub_webui.inl`)
 

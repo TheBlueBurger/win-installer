@@ -19,6 +19,8 @@
 #include <shldisp.h>
 #include <compressapi.h>
 #include <shlwapi.h>
+#include <sddl.h>
+#include <aclapi.h>
 #include <wrl/client.h>
 #ifndef SB_NO_WEBUI  // stub_lite.cpp builds this file without the web UI (no WebView2 code)
 #include <wrl.h>
@@ -41,6 +43,11 @@
 #pragma comment(lib, "msimg32.lib")
 #pragma comment(lib, "version.lib")
 #pragma comment(lib, "shlwapi.lib")
+#pragma comment(lib, "bcrypt.lib")
+// DLLs that are not KnownDLLs are delay-loaded (see build.cmd), so that
+// wWinMain can restrict the DLL search to System32 before any of them load.
+// Otherwise a DLL planted next to the setup (in Downloads, say) would run in it.
+#pragma comment(lib, "delayimp.lib")
 #ifndef SB_NO_WEBUI
 #pragma comment(lib, "dwmapi.lib")
 #pragma comment(lib, "WebView2LoaderStatic.lib")
@@ -110,6 +117,7 @@ static struct {
     bool admin = false;  // installing for all users (decided at startup; see ChooseScope)
     std::wstring installDir, appName, appVersion, exePath, exeDir;
     std::wstring tmpDir;  // {tmp}: private temporary folder, created on first use, deleted at exit
+    std::vector<char> runOffered;  // [Run] postinstall entries offered after installing (Components + Check:)
     ULONGLONG requiredBytes = 0, payloadBytes = 0;  // requiredBytes: for the selected components
     std::map<std::wstring, bool> compSel;  // [Components] name -> selected
     std::set<std::wstring> compInstalled;  // components the existing installation has
@@ -246,18 +254,88 @@ static std::wstring KnownFolder(REFKNOWNFOLDERID id) {
     return r;
 }
 
+// ---- Private temporary folders ------------------------------------------------
+// %TEMP% belongs to the user, so programs running without administrator rights
+// can change anything in it. An elevated setup that wrote a file there and then
+// ran it (a prerequisite in {tmp}, the uninstaller's temporary copy) could have
+// it swapped first. So each temporary folder setup uses is new, and when setup
+// runs elevated only SYSTEM and Administrators can change it. A handle without
+// FILE_SHARE_DELETE stays open until the folder is deleted, so the folder itself
+// cannot be renamed and replaced either.
+static std::map<std::wstring, HANDLE> g_privateDirs;  // lower-case path -> handle
+
+static bool OwnedByAdmins(HANDLE h) {
+    PSID owner = nullptr;
+    PSECURITY_DESCRIPTOR sd = nullptr;
+    if (GetSecurityInfo(h, SE_FILE_OBJECT, OWNER_SECURITY_INFORMATION, &owner, nullptr, nullptr, nullptr, &sd) != ERROR_SUCCESS)
+        return false;
+    bool ok = owner && (IsWellKnownSid(owner, WinBuiltinAdministratorsSid) || IsWellKnownSid(owner, WinLocalSystemSid));
+    LocalFree(sd);
+    return ok;
+}
+
+// Opens a folder so that it cannot be renamed or deleted while the handle is
+// open. Fails for reparse points (junctions, symbolic links) and, when
+// adminOwned is set, for folders not owned by Administrators or SYSTEM.
+static HANDLE LockDir(const std::wstring& path, bool adminOwned) {
+    HANDLE h = CreateFileW(path.c_str(), FILE_LIST_DIRECTORY | READ_CONTROL | FILE_READ_ATTRIBUTES,
+                           FILE_SHARE_READ | FILE_SHARE_WRITE, nullptr, OPEN_EXISTING,
+                           FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT, nullptr);
+    if (h == INVALID_HANDLE_VALUE) return h;
+    BY_HANDLE_FILE_INFORMATION fi;
+    if (!GetFileInformationByHandle(h, &fi) || !(fi.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) ||
+        (fi.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT) || (adminOwned && !OwnedByAdmins(h))) {
+        CloseHandle(h);
+        return INVALID_HANDLE_VALUE;
+    }
+    return h;
+}
+
+// Creates "%TEMP%\<prefix><pid>-<n>". Returns an empty string on failure.
+static std::wstring PrivateTempDir(const wchar_t* prefix) {
+    wchar_t buf[MAX_PATH];
+    DWORD l = GetTempPathW(MAX_PATH, buf);
+    if (!l || l >= MAX_PATH) return L"";
+    PSECURITY_DESCRIPTOR sd = nullptr;
+    if (g.elevated &&
+        !ConvertStringSecurityDescriptorToSecurityDescriptorW(L"O:BAD:P(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)", SDDL_REVISION_1, &sd, nullptr))
+        return L"";
+    SECURITY_ATTRIBUTES sa = {sizeof(sa), sd, FALSE};
+    std::wstring result;
+    ULONGLONG seed = GetTickCount64();
+    for (int attempt = 0; attempt < 50 && result.empty(); ++attempt) {
+        std::wstring t = std::wstring(buf, l) + prefix + std::to_wstring(GetCurrentProcessId()) + L"-" +
+                         std::to_wstring((seed + attempt * 7919) & 0xFFFFFF);
+        if (!CreateDirectoryW(t.c_str(), sd ? &sa : nullptr)) continue;  // taken: try another name
+        HANDLE h = LockDir(t, sd != nullptr);
+        if (h == INVALID_HANDLE_VALUE) continue;  // replaced before it could be opened
+        g_privateDirs[Lower(t)] = h;
+        result = t;
+    }
+    LocalFree(sd);
+    return result;
+}
+
+// Closes the handle that keeps a PrivateTempDir folder in place, so it can be deleted.
+static void UnlockPrivateDir(const std::wstring& path) {
+    auto it = g_privateDirs.find(Lower(path));
+    if (it == g_privateDirs.end()) return;
+    CloseHandle(it->second);
+    g_privateDirs.erase(it);
+}
+
 static std::wstring ConstantValue(const std::wstring& name) {
     std::wstring n = Lower(name);
     wchar_t buf[MAX_PATH];
     if (n == L"app") return g.installDir;
     if (n == L"src") return g.exeDir;
     if (n == L"tmp") {
+        if (g.tmpDir.empty()) g.tmpDir = PrivateTempDir(L"setup-");
         if (g.tmpDir.empty()) {
-            DWORD l = GetTempPathW(MAX_PATH, buf);
-            std::wstring t = std::wstring(buf, l) + L"setup-" + std::to_wstring(GetCurrentProcessId()) + L"-" +
-                             std::to_wstring(GetTickCount64() & 0xFFFFFF);
-            if (CreateDirectoryW(t.c_str(), nullptr)) g.tmpDir = t;
-            else { std::wstring u(buf, l); if (!u.empty() && u.back() == L'\\') u.pop_back(); return u; }
+            // Never fall back to %TEMP% itself: files written there would be
+            // exposed and never cleaned up. "<" makes every use of this path fail.
+            Log(L"Unable to create a temporary folder for {tmp}");
+            return L"<temporary folder unavailable>";
         }
         return g.tmpDir;
     }
@@ -325,8 +403,15 @@ static ULONGLONG SharedSavings() {
 // Disk space for the selected components (files without a component always count).
 static void UpdateRequiredBytes() {
     ULONGLONG skip = SharedSavings();
-    for (auto& c : cfg.components)
-        if (!ComponentSelected(c.name)) skip += _wcstoui64(c.size.c_str(), nullptr, 10);
+    // "a b=123|c=456": bytes per Components list. A file in "a b" counts while
+    // either component is selected (per-component sizes would subtract it twice).
+    std::wstring lists = cfg.Get(L"ComponentBytes");
+    if (!lists.empty())
+        for (auto& item : Split(lists, L'|')) {
+            size_t eq = item.rfind(L'=');
+            if (eq != std::wstring::npos && !ComponentsSelected(item.substr(0, eq)))
+                skip += _wcstoui64(item.c_str() + eq + 1, nullptr, 10);
+        }
     g.requiredBytes = g.payloadBytes > skip ? g.payloadBytes - skip : 0;
 }
 
@@ -651,6 +736,10 @@ static void RemoveStaleBackups(const std::wstring& dir) {
             if (alive == WAIT_TIMEOUT) continue;
         }
         std::wstring sub = dir + L"\\" + fd.cFileName;
+        if (fd.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT) {  // not ours: never look inside
+            RemoveDirectoryW(sub.c_str());
+            continue;
+        }
         WIN32_FIND_DATAW fd2;
         HANDLE f2 = FindFirstFileW((sub + L"\\*").c_str(), &fd2);
         if (f2 != INVALID_HANDLE_VALUE) {
@@ -1113,7 +1202,9 @@ static int ExtractPayload(InstallState& st) {
     for (uint32_t i = 0; i < f.chunkCount && result == RESULT_OK; ++i) {
         const ChunkInfo& c = pi.chunks[i];
         comp.resize(c.compSize);
-        if (!ReadData(pi, offset, comp.data(), comp.size()) || Crc32(comp.data(), comp.size()) != c.crc32) {
+        uint8_t digest[32];
+        if (!ReadData(pi, offset, comp.data(), comp.size()) || Crc32(comp.data(), comp.size()) != c.crc32 ||
+            !Sha256(comp.data(), comp.size(), digest) || memcmp(digest, c.sha256, sizeof(digest)) != 0) {
             st.error = kCorrupt;
             result = RESULT_FAILED;
             break;
@@ -1641,6 +1732,43 @@ static void ApplyPath(InstallState& st) {
 // ===========================================================================
 // Installation
 // ===========================================================================
+// An all-users installation is run, updated and uninstalled with administrator
+// rights. If users could change its folder (C:\Tools, say, or a folder in
+// ProgramData), any of them could replace uninstall.exe, which Settings > Apps
+// starts elevated, or edit uninstall.dat so the uninstaller deletes other files.
+// So outside Program Files (which is already protected) the folder gets the same
+// protection: only SYSTEM and Administrators may change it, users may read and run.
+static void SecureInstallDir(const InstallState& st) {
+    if (!g.admin || !g.elevated) return;
+    std::wstring dir = Lower(st.dir) + L"\\";
+    wchar_t win[MAX_PATH];
+    GetWindowsDirectoryW(win, MAX_PATH);
+    for (auto& root : {KnownFolder(FOLDERID_ProgramFiles), KnownFolder(FOLDERID_ProgramFilesX86), std::wstring(win)})
+        if (!root.empty() && IStartsWith(dir, Lower(root) + L"\\")) return;
+    // Only folders this setup created or an earlier installation of the app is
+    // in: an existing folder of the user's own is left as it is.
+    bool created = std::any_of(st.createdDirs.begin(), st.createdDirs.end(), [&](const std::wstring& d) { return IEquals(d, st.dir); });
+    if (!created && !Exists(st.dir + L"\\uninstall.dat") && !PathIsDirectoryEmptyW(st.dir.c_str())) {
+        Log(L"Warning: " + st.dir + L" already has other files; its permissions are left unchanged");
+        return;
+    }
+    PSECURITY_DESCRIPTOR sd = nullptr;
+    if (!ConvertStringSecurityDescriptorToSecurityDescriptorW(
+            L"O:BAD:P(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)(A;OICI;0x1200a9;;;BU)(A;OICI;0x1200a9;;;AC)", SDDL_REVISION_1, &sd, nullptr))
+        return;
+    PACL dacl = nullptr;
+    PSID owner = nullptr;
+    BOOL present = FALSE, defaulted = FALSE;
+    GetSecurityDescriptorDacl(sd, &present, &dacl, &defaulted);
+    GetSecurityDescriptorOwner(sd, &owner, &defaulted);
+    DWORD r = SetNamedSecurityInfoW(const_cast<wchar_t*>(st.dir.c_str()), SE_FILE_OBJECT,
+                                    OWNER_SECURITY_INFORMATION | DACL_SECURITY_INFORMATION | PROTECTED_DACL_SECURITY_INFORMATION,
+                                    owner, nullptr, dacl, nullptr);
+    LocalFree(sd);
+    Log(r == ERROR_SUCCESS ? L"Restricted changes to " + st.dir + L" to administrators"
+                           : L"Warning: could not set the permissions of " + st.dir + L": " + ErrText(r));
+}
+
 static int DoInstall(InstallState& st) {
     Log(L"Destination: " + st.dir);
     NotifyText(WM_APP_STATUS, L"Preparing to install...");
@@ -1651,6 +1779,7 @@ static int DoInstall(InstallState& st) {
         st.error = L"Unable to create the folder:\n" + st.dir + L"\n\n" + ErrText(e);
         return RESULT_FAILED;
     }
+    SecureInstallDir(st);
     AddUninstallDirs(st, st.dir);
     RemoveStaleBackups(st.dir);
 
@@ -1932,6 +2061,20 @@ static void UpdateNextEnabled() {
     EnableWindow(g.next, ok);
 }
 
+// Whether Finish-page checkbox k is offered: its components were installed and
+// its Check: passes. Evaluated once, after installing, so that a Check: can test
+// for installed files (fileexists({app}\x.exe)) and use the chosen folder.
+static bool RunOffered(size_t k) {
+    if (g.runOffered.size() != g.runChecks.size()) {
+        g.runOffered.clear();
+        for (size_t i = 0; i < g.runChecks.size(); ++i) {
+            const RunEntry& r = cfg.run[g.runEntry[i]];
+            g.runOffered.push_back(ComponentsSelected(r.components) && CheckPasses(r.check, r.file));
+        }
+    }
+    return g.runOffered[k];
+}
+
 static void SetPageIndex(int idx) {
     g.pageIdx = idx;
     int p = CurPage();
@@ -1949,7 +2092,7 @@ static void SetPageIndex(int idx) {
     show(g.file, p == PG_INSTALL);
     show(g.progress, p == PG_INSTALL);
     for (size_t k = 0; k < g.runChecks.size(); ++k)
-        show(g.runChecks[k], p == PG_FINISH && g.success && ComponentsSelected(cfg.run[g.runEntry[k]].components));
+        show(g.runChecks[k], p == PG_FINISH && g.success && RunOffered(k));
     show(g.back, p != PG_WELCOME && p != PG_FINISH);
     show(g.cancel, p != PG_FINISH);
 
@@ -2028,7 +2171,7 @@ static void Paint(HDC dc) {
             DrawTextW(dc, g.installDir.c_str(), -1, &pr, DT_SINGLELINE | DT_PATH_ELLIPSIS | DT_NOPREFIX);
             y += S(36);
             for (size_t k = 0; k < g.runChecks.size(); ++k) {
-                if (!ComponentsSelected(cfg.run[g.runEntry[k]].components)) continue;
+                if (!RunOffered(k)) continue;
                 MoveWindow(g.runChecks[k], x, y, w, S(20), TRUE);
                 y += S(24);
             }
@@ -2320,7 +2463,7 @@ static LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
         if (!g.noRun) {
             for (size_t i = 0; i < cfg.run.size(); ++i) {
                 const RunEntry& r = cfg.run[i];
-                if (!HasFlag(r.flags, L"postinstall") || !CheckPasses(r.check, r.file)) continue;
+                if (!HasFlag(r.flags, L"postinstall")) continue;  // Check: is evaluated after installing (RunOffered)
                 HWND h = mk(L"BUTTON", RunCheckText(r), WS_TABSTOP | BS_AUTOCHECKBOX, IDC_RUN0 + (int)g.runChecks.size());
                 SendMessageW(h, BM_SETCHECK, HasFlag(r.flags, L"unchecked") ? BST_UNCHECKED : BST_CHECKED, 0);
                 g.runChecks.push_back(h);
@@ -2489,7 +2632,7 @@ static LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
 }
 
 static int RunWizard(int show) {
-    LoadLibraryW(L"Msftedit.dll");
+    LoadLibraryExW(L"Msftedit.dll", nullptr, LOAD_LIBRARY_SEARCH_SYSTEM32);
     g.white = CreateSolidBrush(RGB(255, 255, 255));
     WNDCLASSEXW wc = {sizeof(wc)};
     wc.lpfnWndProc = WndProc;
@@ -2869,6 +3012,13 @@ static bool InstalledForAllUsers(const std::wstring& dir) {
 }
 
 static void DeleteTree(const std::wstring& dir) {
+    DWORD attrs = GetFileAttributesW(dir.c_str());
+    if (attrs == INVALID_FILE_ATTRIBUTES) return;
+    if (attrs & FILE_ATTRIBUTE_REPARSE_POINT) {  // a junction or link: remove it, never what it points to
+        if (!RemoveDirectoryW(dir.c_str())) DeleteFileW(dir.c_str());
+        return;
+    }
+    if (!(attrs & FILE_ATTRIBUTE_DIRECTORY)) return;
     WIN32_FIND_DATAW fd;
     HANDLE f = FindFirstFileW((dir + L"\\*").c_str(), &fd);
     if (f != INVALID_HANDLE_VALUE) {
@@ -2914,12 +3064,14 @@ static int RunUninstaller(Args a) {
             return 1;
         }
         if (!webPossible && box(confirmText, MB_YESNO | MB_ICONQUESTION) == IDNO) return 2;
-        wchar_t tmp[MAX_PATH];
-        GetTempPathW(MAX_PATH, tmp);
-        std::wstring temp = std::wstring(tmp) + L"uninst-" + std::to_wstring(GetCurrentProcessId()) + L"-" +
-                            std::to_wstring(GetTickCount64()) + L".exe";
-        if (!CopyFileW(g.exePath.c_str(), temp.c_str(), FALSE)) {
-            box(L"Unable to start the uninstaller.\n\n" + ErrText(GetLastError()), MB_OK | MB_ICONERROR);
+        // The copy goes into a private folder (see PrivateTempDir), so that when
+        // elevated nothing can replace it between copying and starting it.
+        std::wstring tempDir = PrivateTempDir(L"uninst-");
+        std::wstring temp = tempDir + L"\\uninstall.exe";
+        if (tempDir.empty() || !CopyFileW(g.exePath.c_str(), temp.c_str(), FALSE)) {
+            DWORD e = tempDir.empty() ? ERROR_CANNOT_MAKE : GetLastError();
+            if (!tempDir.empty()) { UnlockPrivateDir(tempDir); RemoveDirectoryW(tempDir.c_str()); }
+            box(L"Unable to start the uninstaller.\n\n" + ErrText(e), MB_OK | MB_ICONERROR);
             return 1;
         }
         std::wstring cmd = L"\"" + temp + L"\" \"/UNINSTALLDIR=" + dir + L"\" /WAITPID=" + std::to_wstring(GetCurrentProcessId());
@@ -2933,6 +3085,8 @@ static int RunUninstaller(Args a) {
         if (!CreateProcessW(temp.c_str(), cmd.data(), nullptr, nullptr, FALSE, 0, nullptr, nullptr, &si, &pi)) {
             box(L"Unable to start the uninstaller.\n\n" + ErrText(GetLastError()), MB_OK | MB_ICONERROR);
             DeleteFileW(temp.c_str());
+            UnlockPrivateDir(tempDir);
+            RemoveDirectoryW(tempDir.c_str());
             return 1;
         }
         // The temp copy waits for this process to exit (it must delete our exe),
@@ -2989,6 +3143,8 @@ static int RunUninstaller(Args a) {
     wchar_t sys[MAX_PATH];
     GetSystemDirectoryW(sys, MAX_PATH);
     std::wstring cmd = L"\"" + std::wstring(sys) + L"\\cmd.exe\" /c ping -n 3 127.0.0.1 >nul & del /f /q \"" + g.exePath + L"\"";
+    // The copy runs from its own folder ("uninst-<pid>-<n>\uninstall.exe"); remove it if empty.
+    if (IStartsWith(PathFindFileNameW(g.exeDir.c_str()), L"uninst-")) cmd += L" & rd \"" + g.exeDir + L"\"";
     STARTUPINFOW si = {sizeof(si)};
     PROCESS_INFORMATION pi;
     if (CreateProcessW(nullptr, cmd.data(), nullptr, nullptr, FALSE, CREATE_NO_WINDOW, nullptr, nullptr, &si, &pi)) {
@@ -3031,8 +3187,14 @@ static Args ParseArgs() {
     }
     LocalFree(argv);
     // NSIS convention: `_?=<dir>` is last, unquoted, and may contain spaces.
+    // Only a " _?=" outside quotes counts, not one inside a quoted /LOG= or /DIR= value.
     std::wstring raw = GetCommandLineW();
-    size_t at = raw.find(L" _?=");
+    size_t at = std::wstring::npos;
+    bool quoted = false;
+    for (size_t k = 0; k + 4 <= raw.size(); ++k) {
+        if (raw[k] == L'"') quoted = !quoted;
+        else if (!quoted && raw.compare(k, 4, L" _?=") == 0) { at = k; break; }
+    }
     if (at != std::wstring::npos) {
         a.inPlaceDir = Trim(raw.substr(at + 4));
         if (a.inPlaceDir.size() > 1 && a.inPlaceDir.front() == L'"' && a.inPlaceDir.back() == L'"')
@@ -3060,6 +3222,9 @@ static void WaitForPid(DWORD pid) {
 }
 
 int WINAPI wWinMain(HINSTANCE inst, HINSTANCE, PWSTR, int show) {
+    // Load DLLs only from System32, never from the setup's own folder (see the
+    // delay-load note at the top). This must come before anything else.
+    SetDefaultDllDirectories(LOAD_LIBRARY_SEARCH_SYSTEM32);
     g.inst = inst;
     wchar_t self[MAX_PATH * 2];
     GetModuleFileNameW(nullptr, self, ARRAYSIZE(self));
@@ -3129,8 +3294,12 @@ int WINAPI wWinMain(HINSTANCE inst, HINSTANCE, PWSTR, int show) {
     } else if ((rc = ChooseScope(a)) >= 0) {
         // Cancelled, or the elevated copy did the installation.
     } else {
-        HANDLE mutex = CreateMutexW(nullptr, TRUE, (L"Local\\SetupBuilder_" + g.appName).c_str());
-        if (GetLastError() == ERROR_ALREADY_EXISTS) {
+        // One setup per app at a time. Named after AppId; "\" is not allowed in a
+        // mutex name (CreateMutex would fail and the check would be skipped).
+        std::wstring mutexName = cfg.Get(L"AppId", g.appName);
+        for (wchar_t& ch : mutexName) if (ch == L'\\') ch = L'_';
+        HANDLE mutex = CreateMutexW(nullptr, TRUE, (L"Local\\SetupBuilder_" + mutexName).c_str());
+        if (mutex && GetLastError() == ERROR_ALREADY_EXISTS) {
             if (!g.silent) MessageBoxW(nullptr, L"Setup is already running.", (L"Setup - " + g.appName).c_str(), MB_OK | MB_ICONWARNING);
             return 1;
         }
@@ -3200,7 +3369,11 @@ int WINAPI wWinMain(HINSTANCE inst, HINSTANCE, PWSTR, int show) {
         }
         if (mutex) CloseHandle(mutex);
     }
-    if (!g.tmpDir.empty()) DeleteTree(g.tmpDir);
+    if (!g.tmpDir.empty()) {
+        DeleteTree(g.tmpDir);  // the contents, while the folder is still locked in place
+        UnlockPrivateDir(g.tmpDir);
+        RemoveDirectoryW(g.tmpDir.c_str());
+    }
     Log(L"Exit code: " + std::to_wstring(rc));
     if (g_log != INVALID_HANDLE_VALUE) CloseHandle(g_log);
     CoUninitialize();

@@ -344,7 +344,7 @@ static std::wstring InfoJson() {
     std::wstring post = L"[";
     for (size_t i = 0; i < cfg.run.size() && !g.noRun; ++i) {
         const RunEntry& r = cfg.run[i];
-        if (!HasFlag(r.flags, L"postinstall") || !CheckPasses(r.check, r.file)) continue;
+        if (!HasFlag(r.flags, L"postinstall")) continue;  // Check: is evaluated after installing (see "done")
         if (post.size() > 1) post += L",";
         post += L"{\"id\":" + std::to_wstring(i) + L",\"text\":" + JStr(StripAmp(RunCheckText(r))) + L",\"checked\":" +
                 JBool(!HasFlag(r.flags, L"unchecked")) + L",\"components\":" + JsonNames(r.components) + L"}";
@@ -399,6 +399,11 @@ static const wchar_t kWebShim[] = LR"JS(
       return;
     }
     if (!m.event) return;
+    if (m.event === 'done' && m.data && Array.isArray(m.data.postInstall)) {
+      const keep = new Set(m.data.postInstall);
+      for (let i = info.postInstall.length - 1; i >= 0; i--)
+        if (!keep.has(info.postInstall[i].id)) info.postInstall.splice(i, 1);
+    }
     const ls = listeners[m.event] || [];
     if (ls.length === 0) {
       if (m.event === 'closerequest') wv.postMessage({ cmd: 'defaultClose', args: {} });
@@ -1020,11 +1025,10 @@ static void ConfigureWebView(HWND h) {
     gw.web->add_WebMessageReceived(
         Callback<ICoreWebView2WebMessageReceivedEventHandler>([](ICoreWebView2*, ICoreWebView2WebMessageReceivedEventArgs* args) {
             LPWSTR source = nullptr, json = nullptr;
-            if (SUCCEEDED(args->get_Source(&source))) {
-                bool trusted = IStartsWith(source, kWebOrigin);
-                CoTaskMemFree(source);
-                if (!trusted) return S_OK;
-            }
+            if (FAILED(args->get_Source(&source)) || !source) return S_OK;  // unknown sender: ignore
+            bool trusted = IStartsWith(source, kWebOrigin);
+            CoTaskMemFree(source);
+            if (!trusted) return S_OK;
             if (FAILED(args->get_WebMessageAsJson(&json))) return S_OK;
             JValue msg;
             bool ok = JParser(json).Parse(msg);
@@ -1129,7 +1133,15 @@ static void CleanStaleWebViewFolders(const std::wstring& tempDir) {
         HANDLE p = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, FALSE, pid);
         if (p) { CloseHandle(p); continue; }  // owner still running
         if (GetLastError() == ERROR_ACCESS_DENIED) continue;  // exists, but belongs to someone else
-        DeleteTree(tempDir + fd.cFileName);
+        std::wstring path = tempDir + fd.cFileName;
+        // Lock the folder in place first (no junctions, and when elevated only
+        // folders an elevated setup made), so it cannot be swapped for a link
+        // to somewhere else while it is being deleted.
+        HANDLE lock = LockDir(path, g.elevated);
+        if (lock == INVALID_HANDLE_VALUE) continue;
+        DeleteTree(path);
+        CloseHandle(lock);
+        RemoveDirectoryW(path.c_str());
         Log(L"Removed stale WebView2 folder: " + std::wstring(fd.cFileName));
     } while (FindNextFileW(f, &fd));
     FindClose(f);
@@ -1139,8 +1151,8 @@ static bool StartWebView(HWND h) {
     wchar_t tmp[MAX_PATH];
     GetTempPathW(MAX_PATH, tmp);
     CleanStaleWebViewFolders(tmp);
-    gw.userDataDir = std::wstring(tmp) + L"SetupWebView2-" + std::to_wstring(GetCurrentProcessId()) + L"-" +
-                    std::to_wstring(GetTickCount64());
+    gw.userDataDir = PrivateTempDir(L"SetupWebView2-");
+    if (gw.userDataDir.empty()) { gw.failReason = L"a temporary folder could not be created"; return false; }
     HRESULT hr = CreateCoreWebView2EnvironmentWithOptions(
         nullptr, gw.userDataDir.c_str(), nullptr,
         Callback<ICoreWebView2CreateCoreWebView2EnvironmentCompletedHandler>([h](HRESULT result, ICoreWebView2Environment* env) {
@@ -1249,6 +1261,15 @@ static LRESULT CALLBACK WebWndProc(HWND h, UINT msg, WPARAM wp, LPARAM lp) {
             for (auto& x : v) s += (s.size() > 1 ? L"," : L"") + JStr(x);
             return s + L"]";
         };
+        // Finish-page programs still offered: their Check: is evaluated now that
+        // the files are installed. The setup API drops the others from info.postInstall.
+        std::wstring offered = L"[";
+        for (size_t i = 0; i < cfg.run.size() && !g.noRun && g.success && !gw.uninstallMode; ++i) {
+            const RunEntry& r = cfg.run[i];
+            if (!HasFlag(r.flags, L"postinstall") || !ComponentsSelected(r.components) || !CheckPasses(r.check, r.file)) continue;
+            offered += (offered.size() > 1 ? L"," : L"") + std::to_wstring(i);
+        }
+        offered += L"]";
         std::wstring error = g.success || gw.cancelled ? L""
                            : gw.uninstallMode ? L"Some items could not be removed. You can delete them manually."
                                               : g_st.error;
@@ -1256,6 +1277,7 @@ static LRESULT CALLBACK WebWndProc(HWND h, UINT msg, WPARAM wp, LPARAM lp) {
                               L",\"error\":" + JStr(error) +
                               L",\"warnings\":" + list(gw.uninstallMode ? std::vector<std::wstring>() : g_st.warnings) +
                               L",\"failed\":" + list(gw.uninstallMode ? g_uninstFailed : std::vector<std::wstring>()) +
+                              L",\"postInstall\":" + offered +
                               L",\"installDir\":" + JStr(g.installDir) + L"}");
         if (gw.cancelled && gw.closePending) DestroyWindow(h);
         return 0;
@@ -1287,7 +1309,7 @@ static bool RunWebUi(int& rc) {
     if (!WebView2Available(version)) { gw.failReason = L"the Microsoft Edge WebView2 Runtime is not installed"; return false; }
     if (!LoadWebUiFiles()) { gw.failReason = L"the web UI files are damaged"; return false; }
     Log(L"Starting web UI (WebView2 " + version + L")");
-    LoadLibraryW(L"Msftedit.dll");
+    LoadLibraryExW(L"Msftedit.dll", nullptr, LOAD_LIBRARY_SEARCH_SYSTEM32);
 
     int cw = 640, ch = 460;
     std::wstring size = cfg.Get(L"CustomUISize");
@@ -1339,9 +1361,15 @@ static bool RunWebUi(int& rc) {
     DestroyIcon(smallIcon);
 
     // The browser processes exit shortly after the control is closed.
-    for (int i = 0; i < 50 && IsDir(gw.userDataDir); ++i) {
+    // Its contents are deleted while the folder is still locked in place (see PrivateTempDir).
+    for (int i = 0; i < 50 && !gw.userDataDir.empty() && IsDir(gw.userDataDir); ++i) {
         DeleteTree(gw.userDataDir);
-        if (IsDir(gw.userDataDir)) Sleep(100);
+        if (PathIsDirectoryEmptyW(gw.userDataDir.c_str())) break;
+        Sleep(100);
+    }
+    if (!gw.userDataDir.empty()) {
+        UnlockPrivateDir(gw.userDataDir);
+        RemoveDirectoryW(gw.userDataDir.c_str());
     }
 
     if (!gw.shown) {

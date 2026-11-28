@@ -341,6 +341,9 @@ std::wstring SerializeProject(const Project& p) {
     std::wstring s = L"; SetupBuilder project file\r\n\r\n[Setup]\r\n";
     for (size_t i = 0; i < kSetupKeyCount; ++i) {
         std::wstring v = p.Get(kSetupKeys[i]);
+        // Loading trims the value and removes one pair of surrounding quotes, so
+        // quote values that would otherwise change: "x" or ones with outer spaces.
+        if (v != Trim(v) || (v.size() >= 2 && v.front() == L'"' && v.back() == L'"')) v = L"\"" + v + L"\"";
         if (!v.empty()) s += std::wstring(kSetupKeys[i]) + L"=" + v + L"\r\n";
     }
     auto opt = [](const wchar_t* key, const std::wstring& v) { return v.empty() ? std::wstring() : std::wstring(L"; ") + key + L": " + Quote(v); };
@@ -598,6 +601,7 @@ static Compressed CompressChunk(std::vector<BYTE> raw, DWORD alg) {
     }
     c.info.compSize = (uint32_t)c.data.size();
     c.info.crc32 = Crc32(c.data.data(), c.data.size());
+    if (!Sha256(c.data.data(), c.data.size(), c.info.sha256)) Fail(L"Cannot compute a chunk hash.");
     return c;
 }
 
@@ -1441,14 +1445,25 @@ BuildResult Build(const Project& p, const std::wstring& outputOverride, const Bu
         normComps(e.components, Where(e.line, L"[Files]", e.source));
     }
     std::map<std::wstring, ULONGLONG> compSize;
+    // Bytes per distinct Components list. A file in "a b" is installed while either
+    // is selected, so setup subtracts it only when both are cleared.
+    std::map<std::wstring, ULONGLONG> listSize;
     for (auto& f : files) {
         if (!f.components.empty()) {
-            for (auto& n : Words(f.components)) compSize[n] += f.size;
+            std::vector<std::wstring> names = Words(f.components);
+            std::sort(names.begin(), names.end());
+            names.erase(std::unique(names.begin(), names.end()), names.end());
+            std::wstring key;
+            for (auto& n : names) { compSize[n] += f.size; key += (key.empty() ? L"" : L" ") + n; }
+            if (!key.empty()) listSize[key] += f.size;
         }
         if (!f.flags.empty() || !Trim(f.check).empty() || !f.components.empty())
             cfg.fileRules.push_back({f.dest, f.flags, f.check, f.components});
     }
     for (auto& c : cfg.components) c.size = std::to_wstring(compSize[c.name]);
+    std::wstring listBytes;  // "a b=123|c=456"
+    for (auto& [k, v] : listSize) listBytes += (listBytes.empty() ? L"" : L"|") + k + L"=" + std::to_wstring(v);
+    if (!listBytes.empty()) cfg.values[L"ComponentBytes"] = listBytes;
     for (auto& c : cfg.components)
         if (!compSize[c.name] && !HasFlag(c.flags, L"fixed"))
             log(L"Note: component \"" + c.name + L"\" has no files");

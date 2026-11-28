@@ -30,6 +30,10 @@ CustomUIFallback=yes            ; yes: use the classic UI if WebView2 is unavail
 * Every file in the folder is compressed into the installer and served from
   memory at `https://setup.local/`. Use relative URLs (`style.css`,
   `img/logo.png`). External links open in the user's browser.
+* Keep scripts in the folder. A script the page loads from another site (a
+  CDN, say) runs with the same `window.setup` access as your own, including
+  `exec` and `deletePath`, so whoever controls that site controls the setup.
+  Messages to setup are accepted only from `https://setup.local/`.
 * Silent installs (`/S`) never show any UI.
 * Command-line switches for testing: `/WEBDEVTOOLS` enables F12 developer
   tools and the right-click menu; `/NATIVEUI` forces the classic wizard
@@ -54,7 +58,7 @@ falls back to the classic wizard, or shows an error if the fallback is disabled.
 | `license`, `info` | `null` or `{ format: "text" \| "rtf", text, rtf? }`. `text` is always plain text; `rtf` holds the original RTF |
 | `tasks` | Optional shortcuts: `[{ id, text, location, checked }]` |
 | `shortcuts` | All shortcuts: `[{ id, name, location, optional }]` |
-| `postInstall` | Finish-page programs: `[{ id, text, checked, components }]` (empty with `/NORUN`). Hide an entry when none of its `components` (if any) were installed |
+| `postInstall` | Finish-page programs: `[{ id, text, checked, components }]` (empty with `/NORUN`). Their `Check:` is evaluated after installing, so the files exist and `{app}` is the chosen folder: when the `done` event arrives, entries whose components were not installed or whose `Check:` is false have been removed from this array |
 | `shared` | Files installed as hard links (`HardLinks=yes`): `[{ size, members }]`. `members` has one component list per copy (`[]` = always installed). The files take `size` bytes once, however many copies are installed, so a selection that installs `n` of the copies needs `(n - 1) * size` bytes less than the component sizes add up to |
 | `sharedSavings` | Those savings, in bytes, for the `checked` selection. `requiredBytes` already subtracts them |
 | `components` | `[{ name, text, checked, installed, fixed, size, sizeText }]`, from `[Components]`. `checked` is the remembered selection on an update, else the default (so a component added since the last install is checked unless it is `unchecked`). `installed` is true when the existing installation has it. `fixed` ones cannot be cleared. `requiredBytes` assumes the `checked` ones |
@@ -109,7 +113,9 @@ finished. Paths may start with constants (`{app}`, `{appdata}`, ...).
 - **When writing works:** `writeTextFile` and `setRegistryValue` work after a
   successful installation (in the `done` event, or later on the finish page),
   and not in the uninstaller. Collect the settings on earlier pages and write them
-  then.
+  then. This is after the point of no return, so these changes are not part of
+  the rollback: if a write fails, the installation stays as it is, and the
+  page decides what to tell the user.
 - **Uninstall:** by default (`uninstall: true`) the uninstaller removes what the
   call created: a file that did not exist before (and folders it needed), or
   a registry value that did not exist before (and keys left empty). Something
@@ -172,7 +178,7 @@ The page confirms with the user, may run any preparation through `exec` /
 | `status` | `{ text }`: "Extracting files...", "Creating shortcuts...", ... |
 | `file` | `{ text }`: the file currently being written |
 | `noreturn` | Programs from `[Run]` are about to run; cancelling is no longer possible |
-| `done` | `{ success, cancelled, error, warnings: [], installDir }` |
+| `done` | `{ success, cancelled, error, warnings: [], postInstall: [], installDir }`. `postInstall` lists the ids of the finish-page programs still offered (see `setup.info.postInstall`) |
 | `closerequest` | The user clicked the window's close button: `{ installing, done }` |
 
 Default behaviour when the page does **not** subscribe:
