@@ -171,6 +171,14 @@ inline bool ParseRegPath(const std::wstring& path, HKEY& root, std::wstring& sub
     return true;
 }
 
+// A number as the builder accepts it: decimal, or hexadecimal with "0x". A
+// leading zero is decimal ("010" is 10, not octal 8).
+inline unsigned long long ParseNumber(const std::wstring& text) {
+    std::wstring s = Trim(text);
+    if (s.size() > 2 && s[0] == L'0' && (s[1] == L'x' || s[1] == L'X')) return _wcstoui64(s.c_str() + 2, nullptr, 16);
+    return _wcstoui64(s.c_str(), nullptr, 10);
+}
+
 // "10.0.22000" -> {10, 0, 22000, 0}. Returns false if it is not 1-4 numbers.
 inline bool ParseVersion(const std::wstring& v, DWORD out[4]) {
     out[0] = out[1] = out[2] = out[3] = 0;

@@ -484,8 +484,45 @@ static std::wstring DecodeConsole(const std::string& bytes) {
     return out;
 }
 
-static std::wstring RunExecJob(const ExecJob& j) {
+// A program given without a folder ("tasklist.exe", "notepad") is looked up in
+// System32, the Windows folder and the absolute folders of PATH, never in the
+// setup's own folder (Downloads) or the current folder, where anyone could
+// have put a program of that name. Returns "" if it is not found there.
+static std::wstring ResolveProgram(const std::wstring& file) {
+    if (file.find_first_of(L"\\/:") != std::wstring::npos) return file;  // a path or a URL
+    std::vector<std::wstring> dirs;
+    wchar_t buf[MAX_PATH];
+    if (GetSystemDirectoryW(buf, MAX_PATH)) dirs.push_back(buf);
+    if (GetWindowsDirectoryW(buf, MAX_PATH)) dirs.push_back(buf);
+    DWORD n = GetEnvironmentVariableW(L"PATH", nullptr, 0);
+    std::wstring path(n, L'\0');
+    if (n) path.resize(GetEnvironmentVariableW(L"PATH", path.data(), n));
+    for (auto& d : Split(path, L';')) {
+        std::wstring t = Trim(d);
+        if (t.size() >= 3 && iswalpha(t[0]) && t[1] == L':' && t[2] == L'\\') dirs.push_back(t);  // absolute only
+    }
+    std::vector<std::wstring> names = {file};
+    if (file.find(L'.') == std::wstring::npos)
+        for (const wchar_t* ext : {L".exe", L".com", L".bat", L".cmd"}) names.push_back(file + ext);
+    for (auto& d : dirs)
+        for (auto& nm : names) {
+            std::wstring p = d + (d.back() == L'\\' ? L"" : L"\\") + nm;
+            DWORD a = GetFileAttributesW(p.c_str());
+            if (a != INVALID_FILE_ATTRIBUTES && !(a & FILE_ATTRIBUTE_DIRECTORY)) return p;
+        }
+    return L"";
+}
+
+static std::wstring RunExecJob(ExecJob j) {
     auto fail = [](const std::wstring& e) { return L"{\"ok\":false,\"error\":" + JStr(e) + L"}"; };
+    std::wstring resolved = ResolveProgram(j.file);
+    if (resolved.empty()) return fail(L"Unable to run \"" + j.file + L"\": not found in the system folders or PATH. Use a full path.");
+    j.file = resolved;
+    // Default working directory: the program's folder (not the setup's).
+    if (j.cwd.empty() && j.file.find(L'\\') != std::wstring::npos && !IStartsWith(j.file, L"http")) {
+        j.cwd = ParentDir(j.file);
+        if (!j.cwd.empty() && j.cwd.back() == L':') j.cwd += L'\\';
+    }
     Log(L"Web UI exec: \"" + j.file + L"\" " + j.args);
     if (j.capture) {
         if (j.elevate) return fail(L"capture cannot be combined with elevate");
@@ -583,6 +620,9 @@ static std::wstring NormalizePath(const std::wstring& p) {
 
 // deletePath refuses drive roots and well-known system/user folders.
 static bool IsProtectedPath(const std::wstring& path) {
+    // Device paths (\\?\C:\Windows, \\.\C:\Windows) would get past the
+    // comparisons below, which use normal paths: refuse them.
+    if (IStartsWith(path, L"\\\\?\\") || IStartsWith(path, L"\\\\.\\") || IStartsWith(path, L"\\??\\")) return true;
     if (path.size() <= 3 || !(path.size() > 2 && path[1] == L':' && path[2] == L'\\') && path.rfind(L"\\\\", 0) != 0) return true;
     static const KNOWNFOLDERID* kIds[] = {
         &FOLDERID_Windows, &FOLDERID_System, &FOLDERID_SystemX86, &FOLDERID_ProgramFiles, &FOLDERID_ProgramFilesX86,
@@ -601,9 +641,9 @@ static bool IsProtectedPath(const std::wstring& path) {
 }
 
 // ---- setup.readTextFile / writeTextFile / getRegistryValue / setRegistryValue ----
-// Writing is allowed after a successful installation (the "done" event), when
-// uninstall.dat exists: what the page creates is recorded there, so the
-// uninstaller removes it. W records (files the page wrote) are deleted like F
+// Writing is allowed after a successful installation (the "done" event). What
+// the page creates is recorded in uninstall.dat (when there is an uninstaller),
+// so the uninstaller removes it. W records (files the page wrote) are deleted like F
 // records, but an update never treats them as obsolete.
 static bool WebMayWrite(const WebCmd& c, const wchar_t* what) {
     if (gw.uninstallMode) { WebFail(c, std::wstring(what) + L" is not available in the uninstaller."); return false; }
@@ -617,6 +657,10 @@ static bool WebMayWrite(const WebCmd& c, const wchar_t* what) {
 static void RecordInUninstallLog(const LogRecords& add) {
     if (add.empty()) return;
     std::wstring dat = g.installDir + L"\\uninstall.dat", err;
+    // Without an uninstaller (Uninstaller=no) there is no uninstall.dat, and
+    // creating one would make /UPDATE and the folder check think the app is
+    // installed. Nothing removes the page's changes then.
+    if (!cfg.GetBool(L"Uninstaller", true) || !Exists(dat)) return;
     LogRecords entries;
     ReadUninstallLog(dat, entries);
     for (auto& r : add) {
@@ -947,9 +991,7 @@ static void HandleWebCommand(WebCmd& c) {
         PostMessageW(gw.wnd, WM_APP_WEBCLOSE, 0, 0);
     } else if (cmd == L"openUrl") {
         std::wstring url = c.args[L"url"].Text();
-        bool ok = IStartsWith(url, L"https://") || IStartsWith(url, L"http://") || IStartsWith(url, L"mailto:");
-        if (ok) ShellExecuteW(gw.wnd, L"open", url.c_str(), nullptr, nullptr, SW_SHOWNORMAL);
-        WebReply(c, JBool(ok));
+        WebReply(c, JBool(OpenLink(url, gw.wnd)));  // http(s) and mailto only, never with administrator rights
     } else if (cmd == L"defaultClose") {
         WebDefaultClose();
     } else if (cmd == L"log") {
@@ -969,10 +1011,7 @@ static void WebFailedToStart(const std::wstring& why) {
     PostMessageW(gw.wnd, WM_APP_WEBFAIL, 0, 0);
 }
 
-static void OpenExternally(const std::wstring& uri) {
-    if (IStartsWith(uri, L"https://") || IStartsWith(uri, L"http://") || IStartsWith(uri, L"mailto:"))
-        ShellExecuteW(gw.wnd, L"open", uri.c_str(), nullptr, nullptr, SW_SHOWNORMAL);
-}
+static void OpenExternally(const std::wstring& uri) { OpenLink(uri, gw.wnd); }
 
 static void ConfigureWebView(HWND h) {
     ComPtr<ICoreWebView2Settings> s;

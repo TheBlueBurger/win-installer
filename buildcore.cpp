@@ -618,7 +618,7 @@ public:
     DataSink& operator=(const DataSink&) = delete;
     ~DataSink() {
         CloseSlice();
-        if (!committed_) for (auto& f : files_) DeleteFileW(f.c_str());
+        if (!committed_) for (auto& f : files_) DeleteFileW((f + L".tmp").c_str());
     }
 
     void Write(const void* data, size_t n) {
@@ -629,7 +629,20 @@ public:
     }
 
     void Finish() { CloseSlice(); }
-    void Commit() { committed_ = true; }
+    // Slices are written as "<name>-N.bin.tmp", so a failed or cancelled build leaves
+    // the previous installer and its slices intact. Called once the new .exe is
+    // in place: gives the slices their names and deletes old ones beyond them.
+    void Commit() {
+        committed_ = true;
+        for (auto& f : files_)
+            if (!MoveFileExW((f + L".tmp").c_str(), f.c_str(), MOVEFILE_REPLACE_EXISTING))
+                Fail(L"Cannot write \"%s\": %s", f.c_str(), ErrText(GetLastError()).c_str());
+        for (size_t i = files_.size() + 1;; ++i) {
+            std::wstring stale = prefix_ + L"-" + std::to_wstring(i) + L".bin";
+            if (GetFileAttributesW(stale.c_str()) == INVALID_FILE_ATTRIBUTES) break;
+            if (!DeleteFileW(stale.c_str())) Fail(L"Cannot delete old data file \"%s\": %s", stale.c_str(), ErrText(GetLastError()).c_str());
+        }
+    }
     bool External() const { return external_; }
     ULONGLONG Written() const { return written_; }
     ULONGLONG SliceSize() const { return sliceSize_; }
@@ -660,7 +673,7 @@ private:
         while (n) {
             if (slice_ == INVALID_HANDLE_VALUE || sliceFill_ == sliceSize_) OpenNextSlice();
             size_t take = (size_t)std::min<ULONGLONG>(n, sliceSize_ - sliceFill_);
-            WriteAll(slice_, p, take, files_.back());
+            WriteAll(slice_, p, take, files_.back() + L".tmp");
             sliceFill_ += take;
             p += take;
             n -= take;
@@ -670,8 +683,9 @@ private:
     void OpenNextSlice() {
         CloseSlice();
         files_.push_back(prefix_ + L"-" + std::to_wstring(files_.size() + 1) + L".bin");
-        slice_ = CreateFileW(files_.back().c_str(), GENERIC_WRITE, 0, nullptr, CREATE_ALWAYS, 0, nullptr);
-        if (slice_ == INVALID_HANDLE_VALUE) Fail(L"Cannot create \"%s\": %s", files_.back().c_str(), ErrText(GetLastError()).c_str());
+        std::wstring tmp = files_.back() + L".tmp";
+        slice_ = CreateFileW(tmp.c_str(), GENERIC_WRITE, 0, nullptr, CREATE_ALWAYS, 0, nullptr);
+        if (slice_ == INVALID_HANDLE_VALUE) Fail(L"Cannot create \"%s\": %s", tmp.c_str(), ErrText(GetLastError()).c_str());
         sliceFill_ = 0;
     }
 
@@ -719,7 +733,8 @@ public:
 
     ULONGLONG Fed() const { return fed_; }
 
-    void Finish() {
+    // Writes the chunk table and footer; returns their SHA-256 (see kBindMarker).
+    std::vector<BYTE> Finish() {
         if (!buf_.empty()) Submit();
         while (!pending_.empty()) WriteFront();
         sink_.Finish();
@@ -741,6 +756,12 @@ public:
         f.sliceCount = (uint32_t)sink_.Files().size();
         f.sliceSize = sink_.External() ? sink_.SliceSize() : 0;
         WriteAll(out_, &f, sizeof(f), path_);
+        std::vector<BYTE> bound(infos_.size() * sizeof(ChunkInfo) + sizeof(f));
+        if (!infos_.empty()) memcpy(bound.data(), infos_.data(), infos_.size() * sizeof(ChunkInfo));
+        memcpy(bound.data() + infos_.size() * sizeof(ChunkInfo), &f, sizeof(f));
+        std::vector<BYTE> digest(32);
+        if (!Sha256(bound.data(), bound.size(), digest.data())) Fail(L"Cannot compute the payload hash.");
+        return digest;
     }
 
     ~PayloadWriter() {
@@ -778,6 +799,41 @@ private:
     std::deque<std::future<Compressed>> pending_;
     std::vector<ChunkInfo> infos_;
 };
+
+// Writes the payload hash into the stub's binding block (see kBindMarker). The
+// block is searched for in the PE sections of the installer itself, never in
+// .rsrc, which holds the uninstaller (another copy of the stub).
+static void PatchPayloadBinding(HANDLE h, const std::wstring& path, const std::vector<BYTE>& digest) {
+    auto readAt = [&](ULONGLONG off, void* p, DWORD n) {
+        LARGE_INTEGER pos;
+        pos.QuadPart = (LONGLONG)off;
+        DWORD got = 0;
+        if (!SetFilePointerEx(h, pos, nullptr, FILE_BEGIN) || !ReadFile(h, p, n, &got, nullptr) || got != n)
+            Fail(L"Cannot read \"%s\": %s", path.c_str(), ErrText(GetLastError()).c_str());
+    };
+    IMAGE_DOS_HEADER dos;
+    readAt(0, &dos, sizeof(dos));
+    IMAGE_NT_HEADERS64 nt;
+    readAt((ULONGLONG)dos.e_lfanew, &nt, sizeof(nt));
+    if (dos.e_magic != IMAGE_DOS_SIGNATURE || nt.Signature != IMAGE_NT_SIGNATURE) Fail(L"\"%s\" is not a valid program.", path.c_str());
+    std::vector<IMAGE_SECTION_HEADER> sections(nt.FileHeader.NumberOfSections);
+    ULONGLONG secOff = (ULONGLONG)dos.e_lfanew + offsetof(IMAGE_NT_HEADERS64, OptionalHeader) + nt.FileHeader.SizeOfOptionalHeader;
+    if (!sections.empty()) readAt(secOff, sections.data(), (DWORD)(sections.size() * sizeof(IMAGE_SECTION_HEADER)));
+    static const BYTE zeros[32] = {};
+    std::vector<ULONGLONG> hits;
+    for (auto& s : sections) {
+        if (!memcmp(s.Name, ".rsrc", 6) || !s.SizeOfRawData) continue;
+        std::vector<BYTE> raw(s.SizeOfRawData);
+        readAt(s.PointerToRawData, raw.data(), s.SizeOfRawData);
+        for (size_t i = 0; i + 48 <= raw.size(); ++i)
+            if (!memcmp(&raw[i], kBindMarker, 16) && !memcmp(&raw[i + 16], zeros, 32)) hits.push_back(s.PointerToRawData + i + 16);
+    }
+    if (hits.size() != 1) Fail(L"The installer runtime has no payload binding block (found %d).", (int)hits.size());
+    LARGE_INTEGER pos;
+    pos.QuadPart = (LONGLONG)hits[0];
+    if (!SetFilePointerEx(h, pos, nullptr, FILE_BEGIN)) Fail(L"Cannot write \"%s\"", path.c_str());
+    WriteAll(h, digest.data(), digest.size(), path);
+}
 
 // ===========================================================================
 // Tar writer (streams into the payload writer)
@@ -1631,12 +1687,8 @@ BuildResult Build(const Project& p, const std::wstring& outputOverride, const Bu
     if (!installerWeb) log(L"Installer runtime: classic UI only (no WebView2)");
     WriteResources(tmp.path, res);
 
-    // Remove slice files left over from an earlier build of this installer.
-    for (int i = 1;; ++i) {
-        std::wstring stale = slicePrefix + L"-" + std::to_wstring(i) + L".bin";
-        if (GetFileAttributesW(stale.c_str()) == INVALID_FILE_ATTRIBUTES) break;
-        if (!DeleteFileW(stale.c_str())) Fail(L"Cannot delete old data file \"%s\": %s", stale.c_str(), ErrText(GetLastError()).c_str());
-    }
+    // Slice files of an earlier build are replaced or deleted only once the new
+    // installer is complete (DataSink::Commit).
 
     log(L"Compressing " + std::to_wstring(files.size()) + L" file(s), " + FormatSize(filesSize) + L" (" + comp + L")");
     ULONGLONG payloadSize;
@@ -1659,7 +1711,7 @@ BuildResult Build(const Project& p, const std::wstring& outputOverride, const Bu
                 TarAddFile(w, f, pack[i], cb);
             }
             w.Zeros(1024);  // tar end-of-archive marker
-            w.Finish();
+            PatchPayloadBinding(out.h, tmp.path, w.Finish());
         }
         payloadSize = sink.Written();
         sliceFiles = sink.Files();

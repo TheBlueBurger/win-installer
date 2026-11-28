@@ -135,7 +135,7 @@ setup.on('done', async (r) => {
 
 | Option | Default | Meaning |
 |---|---|---|
-| `file` | (required) | Program, document or URL. `setup.exec('notepad.exe')` is shorthand for `{ file }` |
+| `file` | (required) | Program, document or URL. `setup.exec('notepad.exe')` is shorthand for `{ file }`. A name without a folder is looked up only in System32, the Windows folder and the folders in PATH, never next to the setup; use a full path (`{app}\\tool.exe`) for anything else |
 | `args` | `""` | Command-line arguments |
 | `cwd` | program's folder | Working directory |
 | `wait` | `true` | Wait for the program to exit and report `exitCode` |

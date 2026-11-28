@@ -142,8 +142,9 @@ is rolled back:
 
 ## Running with administrator rights
 
-Setups often start from Downloads and then run elevated, so the stub trusts
-nothing that a program without administrator rights could have changed:
+Setups often start from Downloads and then run elevated. Programs running
+without administrator rights can change Downloads, `%TEMP%` and folders that
+users can write to, so the stub guards against these:
 
 - **DLLs.** DLLs that are not KnownDLLs (`version`, `cabinet`, `comctl32`,
   `msimg32`, `dwmapi`, `bcrypt`) are delay-loaded. The first thing `wWinMain`
@@ -159,10 +160,40 @@ nothing that a program without administrator rights could have changed:
   itself, never what it points to. Leftover WebView2 folders of crashed setups
   are locked the same way before they are deleted, and when elevated only
   folders an elevated setup created are deleted.
-- **The install folder.** An all-users installation outside Program Files gets
-  a protected ACL: Administrators and SYSTEM full control, users read and run
-  (`SecureInstallDir`). This protects `uninstall.exe` and `uninstall.dat`,
-  which the elevated uninstaller trusts.
+- **The payload.** The setup reads its payload from the `.exe` on disk, which
+  can be swapped while it runs. The builder writes the SHA-256 of the chunk
+  table and footer into a block in the stub's data section (`kBindMarker`).
+  The stub reads that block from its mapped image and checks the table and
+  footer against it every time it opens the payload. Each chunk is then
+  checked against its own SHA-256 in the table.
+- **The install folder of an all-users installation** (`PrepareAdminDir`)
+  must be one that only Administrators, SYSTEM and TrustedInstaller can change
+  (`IsAdminOnly`):
+  - A new folder is created with a protected ACL (Administrators and SYSTEM
+    full control, users read and run). In Program Files it is created with the
+    inherited ACL, which is already protected.
+  - An existing empty folder that users can change is replaced by a new,
+    protected one.
+  - An existing folder with files that users can change is refused, unless it
+    holds an installation by an older SetupBuilder (`uninstall.dat`). That
+    folder is taken over from the top down: links and files with several
+    names are deleted, and every other entry gets Administrators as owner and
+    the protected ACL. Its old `uninstall.dat` may have been edited, so only
+    its records for files and folders inside the install folder are kept.
+  - "Inside the install folder" is decided after resolving `..`
+    (`IsInside`).
+- **The uninstaller** only trusts `uninstall.dat` when it runs elevated if
+  users cannot change it or its folder. Otherwise it removes only files and
+  folders inside the install folder, and leaves the registry and PATH alone.
+- **Per-user installations** never run elevated. A per-user setup or
+  uninstaller started with "Run as administrator" by a UAC administrator
+  restarts itself with the desktop shell's token (`DropElevation`).
+- **Programs and links.** Post-install programs and links in the license,
+  information text or web UI open as the signed-in user, never with
+  administrator rights; links only for http, https and mailto. If that is not
+  possible, they are not opened (unless there is no limited token, as with UAC
+  turned off). `setup.exec` looks up a program given without a folder only in
+  System32, the Windows folder and PATH, never next to the setup.
 - **The web UI.** Messages are accepted only when WebView2 reports the
   `https://setup.local` origin, and are ignored when it cannot report one.
 
@@ -220,15 +251,23 @@ stages:
 
 1. `uninstall.exe` (in the install folder) asks for confirmation, unless a web
    UI will do that. It then copies itself to a private folder in `%TEMP%`
-   (`uninst-<pid>-<n>\uninstall.exe`), starts the copy with
-   `/UNINSTALLDIR=… /WAITPID=…`, and exits.
-2. The temporary copy waits for stage 1 to exit and shows the web UI (or the
-   classic message boxes). It runs `[UninstallRun]`, deletes the files, then
-   the folders deepest first, then the registry key. The key is deleted only
-   if its `UninstallString` still points at this installation.
-3. As its very last action, after any message box has closed, the temporary
-   copy starts a hidden `cmd` that deletes it and its folder a couple of
-   seconds after it exits.
+   (`uninst-<pid>-<n>\uninstall.exe`) and starts the copy with
+   `/UNINSTALLDIR=… /WAITPID=… /RESULT=…`. `/RESULT` is the inherited write
+   end of a pipe, the only handle the copy inherits. Stage 1 then waits on the
+   pipe and exits with the result. So `uninstall.exe /S` returns only once the
+   app has been removed, with the real exit code.
+2. The temporary copy takes the app's setup mutex (named after `AppId`;
+   installers take it too, and silent runs wait for it). It shows the web UI
+   (or the classic message boxes), runs `[UninstallRun]`, deletes the files,
+   then the folders deepest first, then the registry key. The key is deleted
+   only if its `UninstallString` still points at this installation. It leaves
+   out stage 1's `uninstall.exe`, which is still running.
+3. It writes the result to the pipe and waits for stage 1 to exit. Then it
+   deletes `uninstall.exe`, retrying for a few seconds, and removes the folders
+   that are now empty.
+4. As its very last action, after any message box has closed, the temporary
+   copy starts a hidden `cmd` (with full paths, in System32) that deletes it
+   and its folder a couple of seconds after it exits.
 
 ## Web UI hosting (`stub_webui.inl`)
 

@@ -182,7 +182,11 @@ points to an existing folder, or when the target folder (`/DIR`, or else
 `Uninstaller=no` has neither, so `/UPDATE` always exits with `3` there.
 
 `uninstall.exe` (in the install folder, also started from Settings > Apps)
-accepts `/S`, `/LOG=`, `/NATIVEUI` and `/WEBDEVTOOLS`.
+accepts `/S`, `/LOG=`, `/NATIVEUI` and `/WEBDEVTOOLS`. It exits once the app
+has been removed: `0` removed, `1` failed or some items could not be
+removed, `2` cancelled. Only one setup or uninstaller of an app runs at a
+time; a silent one waits for the other to finish, so an install started right
+after `uninstall.exe /S` is safe.
 
 ### Updating from the app
 
@@ -225,8 +229,10 @@ by hand:
   deleted once the update succeeds.
 - Files that the previous version installed in the install folder, but the
   new version doesn't, are deleted, along with folders that become empty.
-  They are also removed from `uninstall.dat`. Shortcuts from the previous
-  version are only removed by uninstalling.
+  They are also removed from `uninstall.dat`. So are shortcuts the new
+  version no longer defines, and the files and shortcuts of components that
+  were cleared. A shortcut the new version still defines, but which the user
+  chose not to create this time, is left alone.
 
 ## Repository layout
 

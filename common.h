@@ -65,6 +65,15 @@ static_assert(sizeof(PayloadFooter) % 8 == 0, "footer must keep 8-byte alignment
 
 constexpr char kFooterMagic[8] = {'S', 'P', 'K', 'F', 'O', 'O', 'T', '4'};
 
+// The payload's chunk table and footer are bound to the installer's PE image:
+// the stub has a 48-byte block in a data section, kBindMarker followed by 32
+// zero bytes, and after writing the payload the builder puts the SHA-256 of
+// the chunk table and footer (as written) there. The stub reads the block from
+// its mapped image, which is what Windows (and an Authenticode signature)
+// vouches for, so a payload swapped in on disk after the setup has started, or
+// appended to another copy of the stub, does not match.
+constexpr char kBindMarker[16] = {'S', 'B', '.', 'P', 'A', 'Y', 'L', 'O', 'A', 'D', '.', 'B', 'I', 'N', 'D', '1'};
+
 // SHA-256 of a buffer (Windows 10 and later: no algorithm handle to open).
 inline bool Sha256(const void* p, size_t n, uint8_t out[32]) {
     return n <= 0xFFFFFFFFu && BCryptHash(BCRYPT_SHA256_ALG_HANDLE, nullptr, 0, (PUCHAR)p, (ULONG)n, out, 32) == 0;

@@ -79,17 +79,27 @@ With `preferuser` and `preferglobal`:
   then waits for that copy and returns its exit code.
 
 The uninstaller asks for administrator rights only when it removes an
-all-users installation.
+all-users installation. A per-user setup or uninstaller started with "Run as
+administrator" restarts itself without administrator rights, because a
+per-user installation never needs them.
 
-An all-users installation outside Program Files (`C:\Tools\MyApp`, say) gets
-the same protection as Program Files. Only Administrators and SYSTEM can
-change the folder; users can read and run its files. Otherwise any user could
-replace `uninstall.exe` or edit `uninstall.dat`, and an administrator would
-later run those with full rights. Setup changes the folder's permissions only
-if it created the folder, or the folder is empty, or it already holds an
-installation of the app. A folder that already has other files keeps its
-permissions, and the log notes this. As in Program Files, the app cannot write
-to its own folder then; keep settings in `{autoappdata}` or `{localappdata}`.
+An all-users installation needs a folder that only administrators can change.
+Otherwise any user could replace `uninstall.exe` or edit `uninstall.dat`, and
+an administrator would later run those with full rights.
+
+- **Program Files** is already protected.
+- **Elsewhere** (`C:\Tools\MyApp`, say), setup creates the folder with the
+  same protection: only Administrators and SYSTEM can change it, and users can
+  read and run its files. An existing empty folder is replaced by a protected
+  one.
+- **An existing folder with other files** that users can change is refused.
+  The folder page says so, and a silent install fails. Choose an empty folder
+  or one in Program Files.
+- **An all-users installation by an older SetupBuilder** in such a folder is
+  taken over and protected when it is updated.
+
+As in Program Files, the app cannot write to its own folder then; keep
+settings in `{autoappdata}` or `{localappdata}`.
 
 ## `[Components]`
 
