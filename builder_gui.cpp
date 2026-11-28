@@ -51,9 +51,9 @@ static struct {
     COLORREF customColors[16];
 } g;
 
-static const wchar_t* const kCompValues[] = {L"lzms", L"xpress_huff", L"xpress", L"mszip", L"none"};
-static const wchar_t* const kCompLabels[] = {L"LZMS (best compression)", L"XPRESS Huffman", L"XPRESS (fastest)",
-                                             L"MSZIP", L"None (store only)"};
+static const wchar_t* const kCompValues[] = {L"lzms", L"lzma2", L"xpress_huff", L"xpress", L"mszip", L"none"};
+static const wchar_t* const kCompLabels[] = {L"LZMS (Windows built-in)", L"LZMA2 (smallest)", L"XPRESS Huffman",
+                                             L"XPRESS (fastest)", L"MSZIP", L"None (store only)"};
 static const wchar_t* const kLocValues[] = {L"startmenu", L"desktop", L"startup"};
 static const wchar_t* const kLocLabels[] = {L"Start Menu", L"Desktop", L"Startup folder"};
 static const COLORREF kDefaultWizardColor = RGB(0, 90, 180);
@@ -347,6 +347,15 @@ static void UpdateRegKeyControls() {
     EnableWindow(GetDlgItem(p, IDC_APPID), un && IsChecked(p, IDC_REGKEY));
 }
 
+// The LZMA2 level and dictionary apply only to Compression=lzma2.
+// Empty means the default (level 9, a 128 MB dictionary).
+static void UpdateLzmaControls() {
+    HWND p = g.pages[PAGE_OPTIONS];
+    bool lzma = IEquals(g.proj.Get(L"Compression", L"lzms"), L"lzma2");
+    EnableWindow(GetDlgItem(p, IDC_LZMALEVEL), lzma);
+    EnableWindow(GetDlgItem(p, IDC_LZMADICT), lzma);
+}
+
 static void FillOptionsPage() {
     HWND p = g.pages[PAGE_OPTIONS];
     SetDlgItemTextW(p, IDC_LICENSE, Raw(L"LicenseFile").c_str());
@@ -355,8 +364,11 @@ static void FillOptionsPage() {
     SetDlgItemTextW(p, IDC_SLICESIZE, Raw(L"DiskSliceSize").c_str());
     std::wstring comp = g.proj.Get(L"Compression", L"lzms");
     int sel = 0;
-    for (int i = 0; i < 5; ++i) if (IEquals(comp, kCompValues[i])) sel = i;
+    for (int i = 0; i < (int)ARRAYSIZE(kCompValues); ++i) if (IEquals(comp, kCompValues[i])) sel = i;
     SendDlgItemMessageW(p, IDC_COMPRESSION, CB_SETCURSEL, sel, 0);
+    SetDlgItemTextW(p, IDC_LZMALEVEL, Raw(L"Lzma2Level").c_str());
+    SetDlgItemTextW(p, IDC_LZMADICT, Raw(L"Lzma2Dictionary").c_str());
+    UpdateLzmaControls();
     auto yes = [](const wchar_t* k) { std::wstring v = sp::Lower(g.proj.Get(k, L"yes")); return v == L"yes" || v == L"true" || v == L"1"; };
     Check(p, IDC_UNINSTALLER, yes(L"Uninstaller"));
     Check(p, IDC_REGKEY, yes(L"CreateUninstallRegKey"));
@@ -385,7 +397,8 @@ static INT_PTR CALLBACK OptionsPageProc(HWND h, UINT msg, WPARAM wp, LPARAM lp) 
         int id = LOWORD(wp);
         const wchar_t* key = id == IDC_LICENSE ? L"LicenseFile" : id == IDC_INFO ? L"InfoBeforeFile"
                            : id == IDC_SETUPICON ? L"SetupIcon" : id == IDC_SLICESIZE ? L"DiskSliceSize"
-                           : id == IDC_APPID ? L"AppId" : nullptr;
+                           : id == IDC_APPID ? L"AppId" : id == IDC_LZMALEVEL ? L"Lzma2Level"
+                           : id == IDC_LZMADICT ? L"Lzma2Dictionary" : nullptr;
         if (key && HIWORD(wp) == EN_CHANGE) {
             g.proj.Set(key, GetItemText(h, id));
             MarkDirty();
@@ -423,6 +436,7 @@ static INT_PTR CALLBACK OptionsPageProc(HWND h, UINT msg, WPARAM wp, LPARAM lp) 
             if (HIWORD(wp) == CBN_SELCHANGE) {
                 int sel = (int)SendDlgItemMessageW(h, IDC_COMPRESSION, CB_GETCURSEL, 0, 0);
                 if (sel >= 0) { g.proj.Set(L"Compression", kCompValues[sel]); MarkDirty(); }
+                UpdateLzmaControls();
             }
             break;
         case IDC_UNINSTALLER:
@@ -1365,7 +1379,7 @@ static INT_PTR CALLBACK MainProc(HWND h, UINT msg, WPARAM wp, LPARAM lp) {
         case ID_BUILD_TEST: if (!g.building) TestInstaller(); break;
         case ID_BUILD_FOLDER: OpenOutputFolder(); break;
         case ID_HELP_ABOUT:
-            MessageBoxW(h, L"SetupBuilder 2.5.1\n\nBuilds Windows installers with a classic setup wizard, LZMS "
+            MessageBoxW(h, L"SetupBuilder 2.6.0\n\nBuilds Windows installers with a classic setup wizard, LZMS or LZMA2 "
                            L"compression, shortcuts, post-install programs, an uninstaller and an entry in "
                            L"Settings > Apps.\n\nCommand-line compiler: SetupBuilderCmd.exe <project.setup>",
                         L"About SetupBuilder", MB_OK | MB_ICONINFORMATION);

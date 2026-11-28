@@ -14,5 +14,5 @@ build/
 example/app/Counter.exe
 Output/
 
-# Downloaded WebView2 SDK (build.cmd fetches it)
+# Downloaded WebView2 SDK and LZMA SDK source (build.cmd fetches them)
 deps/

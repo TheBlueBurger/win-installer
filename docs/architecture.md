@@ -18,12 +18,22 @@ uninstaller or the silent installer, depending on its embedded `CONFIG`
 resource and its command line. The builder never compiles anything. It copies
 the stub and customises it with `UpdateResource`.
 
-The stub is built twice. `STUB` includes the web UI host and the static
+The stub is built four times. `STUB` includes the web UI host and the static
 WebView2 loader. `STUBLITE` (`stub_lite.cpp`, which compiles `stub.cpp` with
 `SB_NO_WEBUI`) has only the classic UI, so it contains no WebView2 code and is
-about 160 KB smaller. The builder picks one for the installer and one for the
-uninstaller: `STUB` only for the ones that get a web UI folder (and
+about 140 KB smaller. Both contain the LZMA2 decoder (about 13 KB).
+`UNSTUB` and `UNSTUBLITE` are the same without it (`SB_NO_DECODER`); they are
+used for uninstallers, which never decompress anything. The builder uses
+`STUB`/`UNSTUB` only for a program that gets a web UI folder (and
 `UseCustomUI` is not `no`).
+
+The stubs are compiled for size (`/O1`); the time-critical work is done by the
+Windows decompressors, the LZMA2 decoder (built with `/O2`) and CNG hashing.
+They link the C runtime dynamically from `ucrtbase.dll`, which is part of
+Windows 10 and later (through the `api-ms-win-crt-*` API sets, which the
+loader resolves without searching any folder), but the compiler runtime
+(`vcruntime`) statically, so they need no Visual C++ Redistributable. That
+saves about 100 KB per stub.
 
 ## Build pipeline (`buildcore.cpp`)
 
@@ -47,11 +57,19 @@ uninstaller: `STUB` only for the ones that get a web UI folder (and
 5. **Payload.** The files are streamed into a tar archive:
    - Format: ustar, with pax headers for long or non-ASCII names and files
      over 8 GiB.
-   - The tar stream is cut into 64 MiB chunks and compressed on up to 4
-     threads.
-   - Each compressed chunk is checked by decompressing it again.
-   - Chunks that don't shrink are stored uncompressed.
-   - The chunks are written to disk in order, so memory use stays bounded.
+   - With the Windows algorithms (LZMS and the others), the tar stream is cut
+     into 64 MiB chunks, compressed separately on up to 4 threads, and written
+     to disk in order, so memory use stays bounded. Each compressed chunk is
+     checked by decompressing it again. Chunks that don't shrink are stored
+     uncompressed.
+   - With LZMA2, the whole tar stream becomes one LZMA2 stream (one solid
+     block, so the dictionary sees across the whole archive; the match finder
+     runs on a second thread). The LZMA SDK encoder pulls its input, so it
+     runs on its own thread and the tar writer queues data for it (at most
+     64 MB ahead). The stream starts with the one-byte LZMA2 property (the
+     dictionary size) and is written in 64 MiB verification blocks. The
+     builder decodes every block again and fails if the result is not the
+     input (compared by SHA-256).
 
 ## Payload layout
 
@@ -63,7 +81,7 @@ Resources have 32-bit sizes and are mapped into memory, so the payload is
 [optional Authenticode certificate table]
 ```
 
-`PayloadFooter` (magic `SPKFOOT4`) records:
+`PayloadFooter` (magic `SPKFOOT5`) records:
 
 - the compression algorithm
 - the chunk count
@@ -71,8 +89,11 @@ Resources have 32-bit sizes and are mapped into memory, so the payload is
 - the offsets of the data and the table
 - slice information
 
-Each `ChunkInfo` holds the compressed and raw sizes, a "stored" flag, a
-CRC-32 and a SHA-256 of the chunk as stored. The table is part of the `.exe`,
+Each `ChunkInfo` holds the compressed and raw sizes, a "stored" flag and a
+SHA-256 of the chunk as stored. With LZMA2 (algorithm `0x4C32`), the entries
+are the verification blocks of the one compressed stream instead: their raw
+size is 0, and the footer's total tar size is checked once the stream ends. The
+table is part of the `.exe`,
 so an Authenticode signature on the `.exe` also vouches for slice files, which
 it does not cover itself: a chunk whose SHA-256 does not match stops the
 installation. The stub finds the footer at the end of its own file. If the file is
@@ -114,8 +135,12 @@ links as they were.
 
 1. Create the install folder. Delete `_setup_backup.<pid>` folders left by
    setups that are no longer running.
-2. Read and verify chunks (CRC-32), decompress them, and feed a streaming
-   tar extractor.
+2. Read and verify chunks (SHA-256), decompress them, and feed a streaming
+   tar extractor. With LZMA2, each verification block is checked before any
+   of it reaches the decoder, which streams its output to the extractor. Its
+   memory use is about the dictionary size (128 MB by default, less for less
+   data). The stream must end with its end mark and produce exactly the
+   footer's tar size.
    - Paths with `..`, drive letters or `:` are rejected.
    - If a file is locked, the user gets **Retry/Cancel** (silent mode fails
      instead).
@@ -258,10 +283,20 @@ stages:
    app has been removed, with the real exit code.
 2. The temporary copy takes the app's setup mutex (named after `AppId`;
    installers take it too, and silent runs wait for it). It shows the web UI
-   (or the classic message boxes), runs `[UninstallRun]`, deletes the files,
+   (or the classic message boxes). Before changing anything it asks the
+   Restart Manager which programs have any of the files to delete open
+   (`CheckFilesInUse`). If there are some, a dialog lists them and offers to
+   ask them to close (`RmShutdown`, as at Windows shutdown; Explorer, critical
+   processes and services are never closed), Retry, Continue anyway or Cancel.
+   Nothing has been changed at that point, so Cancel leaves the installation
+   intact (exit code 2; a web UI gets `done` with `cancelled: true` and may
+   call `uninstall()` again). It then runs `[UninstallRun]`, and if that ran
+   anything, checks again without offering Cancel. It then deletes the
+   files (a file that still cannot be deleted gets Retry / Skip / Skip all),
    then the folders deepest first, then the registry key. The key is deleted
    only if its `UninstallString` still points at this installation. It leaves
-   out stage 1's `uninstall.exe`, which is still running.
+   out stage 1's `uninstall.exe`, which is still running. Silent uninstalls
+   never ask: they log the programs and leave the files in use behind.
 3. It writes the result to the pipe and waits for stage 1 to exit. Then it
    deletes `uninstall.exe`, retrying for a few seconds, and removes the folders
    that are now empty.
@@ -304,7 +339,7 @@ stages:
 
 | File | Responsibility |
 |---|---|
-| `common.h` | Payload/footer/chunk structures, resource names, `Config` (de)serialisation, string and CRC-32 helpers |
+| `common.h` | Payload/footer/chunk structures, resource names, `Config` (de)serialisation, string helpers |
 | `stub.cpp` | Runtime: argument parsing, classic wizard, extraction, shortcuts, registry, uninstall, silent mode |
 | `stub_lite.cpp` | Builds `stub.cpp` without the web UI (classic-only runtime) |
 | `stub_webui.inl` | WebView2 host, JSON bridge, `window.setup` commands (`exec`, `deletePath`, …) |

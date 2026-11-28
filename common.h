@@ -41,8 +41,8 @@ namespace sp {
 // ---------------------------------------------------------------------------
 #pragma pack(push, 1)
 struct PayloadFooter {
-    char magic[8];         // "SPKFOOT4"
-    uint32_t algorithm;    // 0 = stored, otherwise COMPRESS_ALGORITHM_*
+    char magic[8];         // "SPKFOOT5" (kFooterMagic)
+    uint32_t algorithm;    // 0 = stored, kAlgLzma2, otherwise COMPRESS_ALGORITHM_*
     uint32_t chunkCount;
     uint64_t rawSize;      // total size of the tar stream
     uint64_t dataOffset;   // file offset of the first chunk in the .exe (0 when sliced)
@@ -55,15 +55,24 @@ struct ChunkInfo {
     uint32_t compSize;
     uint32_t rawSize;
     uint32_t stored;       // 1 = chunk kept uncompressed (did not shrink)
-    uint32_t crc32;        // CRC-32 of the chunk's bytes as stored in the file
-    // SHA-256 of the same bytes. The table is inside the .exe, so a signature
+    // SHA-256 of the chunk's bytes as stored in the file. The table is inside the .exe, so a signature
     // on the .exe also protects slice files (which it does not cover itself).
     uint8_t sha256[32];
 };
 #pragma pack(pop)
 static_assert(sizeof(PayloadFooter) % 8 == 0, "footer must keep 8-byte alignment for signing");
 
-constexpr char kFooterMagic[8] = {'S', 'P', 'K', 'F', 'O', 'O', 'T', '4'};
+constexpr char kFooterMagic[8] = {'S', 'P', 'K', 'F', 'O', 'O', 'T', '5'};
+
+// PayloadFooter::algorithm for Compression=lzma2. The other values are the
+// Windows Compression API's COMPRESS_ALGORITHM_* (2-5) or 0 (stored).
+// With LZMA2 the payload is NOT chunked: the whole tar stream is one LZMA2
+// stream (preceded by its one-byte dictionary-size property), so the
+// dictionary can see across the whole archive. The ChunkInfo table then
+// describes verification blocks: consecutive pieces of the compressed data
+// (kChunkSize each, the last one shorter) with rawSize 0, each checked against
+// its SHA-256 before it is fed to the decoder.
+constexpr uint32_t kAlgLzma2 = 0x4C32;  // "L2"
 
 // The payload's chunk table and footer are bound to the installer's PE image:
 // the stub has a 48-byte block in a data section, kBindMarker followed by 32
@@ -102,21 +111,6 @@ struct UiHeader {
 constexpr char kUiMagic[4] = {'S', 'P', 'U', 'I'};
 constexpr uint64_t kMaxUiSize = 256ull << 20;
 constexpr wchar_t kSep = L'\x1F';
-
-inline uint32_t Crc32(const BYTE* p, size_t n, uint32_t crc = 0) {
-    static const auto table = [] {
-        struct T { uint32_t v[256]; } t{};
-        for (uint32_t i = 0; i < 256; ++i) {
-            uint32_t c = i;
-            for (int k = 0; k < 8; ++k) c = (c & 1) ? 0xEDB88320u ^ (c >> 1) : c >> 1;
-            t.v[i] = c;
-        }
-        return t;
-    }();
-    crc = ~crc;
-    for (size_t i = 0; i < n; ++i) crc = table.v[(crc ^ p[i]) & 0xFF] ^ (crc >> 8);
-    return ~crc;
-}
 
 // ---------------------------------------------------------------------------
 // String helpers

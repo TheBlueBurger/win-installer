@@ -63,6 +63,8 @@
 #define IDC_SLICESIZE       1213
 #define IDC_REGKEY          1214
 #define IDC_APPID           1215
+#define IDC_LZMALEVEL       1216
+#define IDC_LZMADICT        1217
 #define IDC_APPURL          1108
 
 // List pages (Files / Shortcuts / Run)

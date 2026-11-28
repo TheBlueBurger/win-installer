@@ -1,7 +1,7 @@
 // Example uninstaller UI for SetupBuilder (UninstallCustomUI=uninstallui).
 // Shows how a page can run commands (setup.exec), resolve paths
 // (setup.expand / setup.pathExists) and remove extra data (setup.deletePath)
-// before calling setup.uninstall().
+// once setup.uninstall() has removed the app.
 'use strict';
 
 const S = window.setup;
@@ -108,13 +108,6 @@ async function uninstall() {
     const r = await S.exec({ file: '{sys}\\taskkill.exe', args: `/im ${APP_EXE} /f`, capture: true, timeout: 15000 });
     S.log(`taskkill exit ${r.exitCode}: ${r.output.trim()}`);
   }
-  if (state.removeData) {
-    statusLine.textContent = 'Deleting settings and data…';
-    for (const d of state.dataDirs) {
-      const r = await S.deletePath(d, { recursive: true });
-      if (!r.ok) S.log(`could not delete ${d}: ${r.error}`);
-    }
-  }
   const r = await S.uninstall();   // progress/status/file/done events follow
   if (!r.ok) { state.result = { success: false, error: r.error }; state.step = 'done'; render(); }
 }
@@ -132,7 +125,26 @@ S.on('progress', (d) => {
 });
 S.on('status', (d) => { if (statusLine) statusLine.textContent = d.text; });
 S.on('file', (d) => { if (fileLine) fileLine.textContent = d.text; });
-S.on('done', (d) => { state.result = d; state.busy = false; state.step = 'done'; render(); });
+S.on('done', async (d) => {
+  if (d.cancelled) {
+    // Cancelled in the files-in-use dialog: the app is still installed, so offer it again.
+    state.running = await isAppRunning();
+    state.busy = false;
+    state.step = 'confirm';
+    render();
+    return;
+  }
+  // User data goes only once the app itself has been removed.
+  if (d.success && state.removeData) {
+    statusLine.textContent = 'Deleting settings and data…';
+    for (const dir of state.dataDirs) {
+      const r = await S.deletePath(dir, { recursive: true });
+      if (!r.ok) S.log(`could not delete ${dir}: ${r.error}`);
+    }
+  }
+  state.busy = false;
+  state.result = d; state.step = 'done'; render();
+});
 S.on('closerequest', () => { if (state.step !== 'removing') S.close(); });
 
 // ---- Start ---------------------------------------------------------------------------------

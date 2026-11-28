@@ -24,6 +24,10 @@
 #include <sddl.h>
 #include <aclapi.h>
 #include <wrl/client.h>
+#include <restartmanager.h>
+#ifndef SB_NO_DECODER  // the LZMA2 decoder (Compression=lzma2); see build.cmd
+#include "Lzma2Dec.h"
+#endif
 #ifndef SB_NO_WEBUI  // stub_lite.cpp builds this file without the web UI (no WebView2 code)
 #include <wrl.h>
 #include <WebView2.h>
@@ -46,6 +50,7 @@
 #pragma comment(lib, "version.lib")
 #pragma comment(lib, "shlwapi.lib")
 #pragma comment(lib, "bcrypt.lib")
+#pragma comment(lib, "rstrtmgr.lib")
 // DLLs that are not KnownDLLs are delay-loaded (see build.cmd), so that
 // wWinMain can restrict the DLL search to System32 before any of them load.
 // Otherwise a DLL planted next to the setup (in Downloads, say) would run in it.
@@ -1352,16 +1357,114 @@ static bool OpenPayload(PayloadInfo& pi) {
         data += c.compSize;
         raw += c.rawSize;
     }
-    if (raw != f.rawSize) return false;
+    // LZMA2: the table lists verification blocks of one compressed stream, with
+    // no raw sizes (see kAlgLzma2); otherwise the chunks add up to the tar size.
+    if (f.algorithm == kAlgLzma2 ? (raw != 0 || !f.rawSize) : raw != f.rawSize) return false;
     if (!f.sliceCount) return f.dataOffset + data == f.tableOffset;
     if (!f.sliceSize || f.dataOffset != 0 || (data + f.sliceSize - 1) / f.sliceSize != f.sliceCount) return false;
     return FindSlices(pi, data);
 }
 
+#ifndef SB_NO_DECODER
+static void* LzAlloc(ISzAllocPtr, size_t n) { return malloc(n); }
+static void LzFree(ISzAllocPtr, void* p) { free(p); }
+static const ISzAlloc kLzAlloc = {LzAlloc, LzFree};
+
+// Compression=lzma2: one LZMA2 stream (its first byte is the dictionary-size
+// property), read in verification blocks. Each block is checked against the
+// table before any of it reaches the decoder, and the decoder's output is fed
+// to the tar extractor in pieces as it comes.
+static int ExtractLzma2(PayloadInfo& pi, InstallState& st, Extractor& x) {
+    const PayloadFooter& f = pi.footer;
+    CLzma2Dec d;
+    Lzma2Dec_CONSTRUCT(&d);
+    bool allocated = false;
+    std::vector<BYTE> comp, out(1u << 20);
+    ULONGLONG offset = 0, fed = 0;
+    int lastPm = -1, result = RESULT_OK;
+    bool finished = false;
+    for (uint32_t i = 0; i < f.chunkCount && result == RESULT_OK; ++i) {
+        const ChunkInfo& c = pi.chunks[i];
+        comp.resize(c.compSize);
+        uint8_t digest[32];
+        if (!ReadData(pi, offset, comp.data(), comp.size()) ||
+            !Sha256(comp.data(), comp.size(), digest) || memcmp(digest, c.sha256, sizeof(digest)) != 0) {
+            st.error = kCorrupt;
+            result = RESULT_FAILED;
+            break;
+        }
+        offset += c.compSize;
+        const BYTE* in = comp.data();
+        size_t left = comp.size();
+        if (!allocated) {
+            // The dictionary (what setup's memory use depends on) is the size the builder chose (Lzma2Dictionary).
+            if (!left || in[0] > 40) { st.error = kCorrupt; result = RESULT_FAILED; break; }
+            if (Lzma2Dec_Allocate(&d, in[0], &kLzAlloc) != SZ_OK) {
+                st.error = L"Not enough memory to decompress the setup files.";
+                result = RESULT_FAILED;
+                break;
+            }
+            allocated = true;
+            Lzma2Dec_Init(&d);
+            ++in;
+            --left;
+        }
+        while (left && result == RESULT_OK) {
+            if (g_cancel) { result = RESULT_CANCELLED; break; }
+            if (finished) { st.error = kCorrupt; result = RESULT_FAILED; break; }  // data after the end mark
+            SizeT outLen = out.size(), inLen = left;
+            ELzmaStatus status;
+            if (Lzma2Dec_DecodeToBuf(&d, out.data(), &outLen, in, &inLen, LZMA_FINISH_ANY, &status) != SZ_OK) {
+                st.error = kCorrupt;
+                result = RESULT_FAILED;
+                break;
+            }
+            in += inLen;
+            left -= inLen;
+            finished = status == LZMA_STATUS_FINISHED_WITH_MARK;
+            if (outLen && !x.Feed(out.data(), outLen)) { result = RESULT_FAILED; break; }
+            fed += outLen;
+            if (!inLen && !outLen && !finished) { st.error = kCorrupt; result = RESULT_FAILED; break; }
+            int pm = (int)(std::min(fed, f.rawSize) * 1000 / f.rawSize);
+            if (pm != lastPm) { lastPm = pm; NotifyProgress(pm); }
+        }
+    }
+    // The decoder may still hold output after the last input byte.
+    while (result == RESULT_OK && allocated && !finished) {
+        SizeT outLen = out.size(), inLen = 0;
+        ELzmaStatus status;
+        if (Lzma2Dec_DecodeToBuf(&d, out.data(), &outLen, nullptr, &inLen, LZMA_FINISH_ANY, &status) != SZ_OK || !outLen) {
+            st.error = kCorrupt;
+            result = RESULT_FAILED;
+            break;
+        }
+        finished = status == LZMA_STATUS_FINISHED_WITH_MARK;
+        if (!x.Feed(out.data(), outLen)) { result = RESULT_FAILED; break; }
+        fed += outLen;
+    }
+    if (allocated) Lzma2Dec_Free(&d, &kLzAlloc);
+    if (result == RESULT_OK && (!finished || fed != f.rawSize)) { st.error = kCorrupt; result = RESULT_FAILED; }
+    return result;
+}
+#endif
+
 static int ExtractPayload(InstallState& st) {
     PayloadInfo pi;
     if (!OpenPayload(pi)) { st.error = pi.error; return RESULT_FAILED; }
     const PayloadFooter& f = pi.footer;
+    if (f.algorithm == kAlgLzma2) {
+#ifndef SB_NO_DECODER
+        NotifyText(WM_APP_STATUS, L"Extracting files...");
+        NotifyProgress(0);
+        Extractor x(st);
+        int r = ExtractLzma2(pi, st, x);
+        if (r == RESULT_OK && !x.Finished()) { st.error = kCorrupt; r = RESULT_FAILED; }
+        return r;
+#else
+        st.error = kCorrupt;  // uninstall runtimes have no decoder and no payload
+        return RESULT_FAILED;
+#endif
+    }
     DECOMPRESSOR_HANDLE dh = nullptr;
     if (f.algorithm && !CreateDecompressor(f.algorithm, nullptr, &dh)) {
         st.error = L"Unable to initialise decompression.\n\n" + ErrText(GetLastError());
@@ -1378,7 +1481,7 @@ static int ExtractPayload(InstallState& st) {
         const ChunkInfo& c = pi.chunks[i];
         comp.resize(c.compSize);
         uint8_t digest[32];
-        if (!ReadData(pi, offset, comp.data(), comp.size()) || Crc32(comp.data(), comp.size()) != c.crc32 ||
+        if (!ReadData(pi, offset, comp.data(), comp.size()) ||
             !Sha256(comp.data(), comp.size(), digest) || memcmp(digest, c.sha256, sizeof(digest)) != 0) {
             st.error = kCorrupt;
             result = RESULT_FAILED;
@@ -3095,18 +3198,192 @@ static void UndoSystemChanges(const std::vector<std::pair<wchar_t, std::wstring>
     SHChangeNotify(SHCNE_ASSOCCHANGED, SHCNF_IDLIST, nullptr, nullptr);
 }
 
+// ---- Files in use ----------------------------------------------------------
+// The Restart Manager lists the programs that have any of the files open (or
+// loaded, for an .exe or .dll). This process is never listed.
+struct FilesInUse {
+    DWORD session = 0;
+    bool open = false;
+    std::vector<RM_PROCESS_INFO> apps;
+
+    explicit FilesInUse(const std::vector<std::wstring>& paths) {
+        WCHAR key[CCH_RM_SESSION_KEY + 1] = {};
+        if (RmStartSession(&session, 0, key) != ERROR_SUCCESS) return;
+        open = true;
+        std::vector<LPCWSTR> p;
+        for (auto& s : paths) p.push_back(s.c_str());
+        for (size_t i = 0; i < p.size(); i += 512) {
+            UINT n = (UINT)std::min<size_t>(512, p.size() - i);
+            if (RmRegisterResources(session, n, p.data() + i, 0, nullptr, 0, nullptr) != ERROR_SUCCESS) { Close(); return; }
+        }
+        Refresh();
+    }
+    ~FilesInUse() { Close(); }
+    FilesInUse(const FilesInUse&) = delete;
+    FilesInUse& operator=(const FilesInUse&) = delete;
+
+    void Close() {
+        if (open) RmEndSession(session);
+        open = false;
+    }
+    // The same process (not a later one with a reused ID) and not yet exited.
+    static bool StillRunning(const RM_UNIQUE_PROCESS& p) {
+        HANDLE h = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, FALSE, p.dwProcessId);
+        if (!h) return GetLastError() == ERROR_ACCESS_DENIED;  // exists, but we may not look at it
+        FILETIME created, exited, k, u;
+        DWORD code = 0;
+        bool alive = GetExitCodeProcess(h, &code) && code == STILL_ACTIVE;
+        if (alive && GetProcessTimes(h, &created, &exited, &k, &u))
+            alive = CompareFileTime(&created, &p.ProcessStartTime) == 0;
+        CloseHandle(h);
+        return alive;
+    }
+    void Refresh() {
+        apps.clear();
+        if (!open) return;
+        for (int tries = 0; tries < 5; ++tries) {
+            UINT needed = 0, count = (UINT)apps.size();
+            DWORD reasons = 0;
+            DWORD r = RmGetList(session, &needed, &count, apps.empty() ? nullptr : apps.data(), &reasons);
+            if (r == ERROR_SUCCESS) { apps.resize(count); break; }
+            if (r != ERROR_MORE_DATA) { apps.clear(); break; }
+            apps.resize(needed + 4);
+        }
+        // A session keeps listing programs after they exit (as RmStatusStopped or
+        // RmStatusStoppedOther), so keep only those that are still running.
+        DWORD self = GetCurrentProcessId();
+        apps.erase(std::remove_if(apps.begin(), apps.end(), [&](const RM_PROCESS_INFO& a) {
+                       return a.Process.dwProcessId == self || (a.AppStatus & (RmStatusStopped | RmStatusStoppedOther)) ||
+                              !StillRunning(a.Process);
+                   }),
+                   apps.end());
+    }
+    std::wstring Names() const {
+        std::set<std::wstring> seen;
+        std::wstring s;
+        for (auto& a : apps) {
+            std::wstring n = a.strAppName[0] ? a.strAppName : L"Process " + std::to_wstring(a.Process.dwProcessId);
+            if (!seen.insert(Lower(n)).second) continue;
+            s += L"\n    " + n;
+        }
+        return s;
+    }
+    // Explorer, critical processes and services are never closed: nothing would
+    // start Explorer again (no RmRestart), and a stopped service stays stopped.
+    static bool MayClose(const RM_PROCESS_INFO& a) {
+        return a.ApplicationType != RmExplorer && a.ApplicationType != RmCritical && a.ApplicationType != RmService;
+    }
+    bool AnyClosable() const {
+        for (auto& a : apps) if (MayClose(a)) return true;
+        return false;
+    }
+    // Asks the programs to close (as Windows does when it shuts down); true if they did.
+    bool Shutdown() {
+        if (!open) return false;
+        for (auto& a : apps) {
+            if (MayClose(a)) continue;
+            RM_UNIQUE_PROCESS p = a.Process;
+            RmAddFilter(session, nullptr, &p, nullptr, RmNoShutdown);
+        }
+        DWORD r = RmShutdown(session, 0, nullptr);
+        Log(L"Asked the programs using the files to close: " + std::wstring(r == ERROR_SUCCESS ? L"done" : ErrText(r)));
+        Refresh();
+        return apps.empty();
+    }
+};
+
+static HICON LoadMainIcon() {
+    return (HICON)LoadImageW(g.inst, MAKEINTRESOURCEW(1), IMAGE_ICON, GetSystemMetrics(SM_CXICON), GetSystemMetrics(SM_CYICON), 0);
+}
+
+// A task dialog over the uninstaller window (or on its own for the classic uninstaller).
+static int UninstallDialog(const std::wstring& main, const std::wstring& content, const TASKDIALOG_BUTTON* buttons, UINT count,
+                           TASKDIALOG_COMMON_BUTTON_FLAGS common, int def) {
+    std::wstring title = g.appName + L" Uninstall";
+    TASKDIALOGCONFIG c = {sizeof(c)};
+    c.hwndParent = g.wnd;
+    c.dwFlags = TDF_USE_COMMAND_LINKS | TDF_POSITION_RELATIVE_TO_WINDOW;
+    c.pszWindowTitle = title.c_str();
+    c.pszMainInstruction = main.c_str();
+    c.pszContent = content.c_str();
+    c.pButtons = buttons;
+    c.cButtons = count;
+    c.dwCommonButtons = common;
+    c.nDefaultButton = def;
+    c.cxWidth = 300;
+    c.pszMainIcon = TD_WARNING_ICON;
+    int pressed = 0;
+    if (FAILED(TaskDialogIndirect(&c, &pressed, nullptr, nullptr))) return 0;
+    return pressed;
+}
+
+// If programs have files of the app open, the user closes them (or lets the
+// uninstaller ask them to close), continues anyway, or - while nothing has
+// been changed yet (allowCancel) - cancels. Returns false to cancel.
+static bool CheckFilesInUse(const std::vector<std::wstring>& files, bool allowCancel) {
+    std::vector<std::wstring> check;
+    for (auto& f : files) {
+        if (g_inPlaceUninstall && IEquals(f, g.exePath)) continue;
+        if (!g_deferredExe.empty() && IEquals(f, g_deferredExe)) continue;  // stage 1, which waits for this one
+        if (Exists(f)) check.push_back(f);
+    }
+    if (check.empty()) return true;
+    FilesInUse fu(check);
+    while (!fu.apps.empty()) {
+        Log(L"Files are in use by:" + fu.Names());
+        if (g.silent) return true;  // the files that stay in use are reported as not removed
+        std::vector<TASKDIALOG_BUTTON> b;
+        if (fu.AnyClosable())
+            b.push_back({101, L"Close the programs and continue\nThe uninstaller asks them to close. They may ask you to save your work."});
+        b.push_back({102, L"Continue without closing them\nFiles that are still in use are left behind."});
+        int r = UninstallDialog(L"Some programs are using files of " + g.appName,
+                                L"Close these programs, then click Retry:\n" + fu.Names(), b.data(), (UINT)b.size(),
+                                TDCBF_RETRY_BUTTON | (allowCancel ? TDCBF_CANCEL_BUTTON : 0), b[0].nButtonID);
+        if (r == 101) {
+            if (fu.Shutdown()) break;
+            continue;  // some are still running: ask again with what is left
+        }
+        if (r == IDRETRY) { fu.Refresh(); continue; }
+        if (r == IDCANCEL && allowCancel) {
+            Log(L"Uninstall cancelled: files in use");
+            return false;
+        }
+        // 102, or the dialog could not be shown (0): go on rather than never uninstalling.
+        Log(r == 102 ? L"Continuing with files in use" : L"Continuing with files in use (no answer from the dialog)");
+        break;
+    }
+    return true;
+}
+// Deletes one file, asking what to do when it cannot be deleted.
+// skipAll is set when the user chooses to skip every further failure.
+static bool DeleteUninstallFile(const std::wstring& path, bool& skipAll) {
+    for (;;) {
+        SetFileAttributesW(path.c_str(), FILE_ATTRIBUTE_NORMAL);
+        DWORD e = 0;
+        for (int k = 0; k < 5; ++k) {
+            if (DeleteFileW(path.c_str()) || (e = GetLastError()) == ERROR_FILE_NOT_FOUND) return true;
+            Sleep(200);
+        }
+        if (g.silent || skipAll) return false;
+        std::wstring content = path + L"\n\n" + ErrText(e);
+        {
+            FilesInUse fu({path});
+            if (!fu.apps.empty()) content += L"\nIt is in use by:" + fu.Names() + L"\n\nClose it, then click Retry.";
+        }
+        TASKDIALOG_BUTTON b[] = {{103, L"Skip this file\nIt is left behind; you can delete it yourself later."},
+                                 {104, L"Skip all files that cannot be removed"}};
+        int r = UninstallDialog(L"A file could not be removed", content, b, ARRAYSIZE(b), TDCBF_RETRY_BUTTON, IDRETRY);
+        if (r == IDRETRY) continue;
+        if (r == 104) skipAll = true;
+        return false;
+    }
+}
+
 static int DoUninstall() {
     Log(L"Uninstalling from: " + g.installDir);
     LoadComponents(g.installDir, L"", false);  // for [UninstallRun] entries with Components
     g_uninstFailed.clear();
     NotifyProgress(-1);
-    for (auto& r : cfg.uninstallRun) {
-        if (!ComponentsSelected(r.components) || !CheckPasses(r.check, r.file)) continue;
-        NotifyText(WM_APP_STATUS, L"Running uninstall tasks...");
-        NotifyText(WM_APP_FILE, r.desc.empty() ? ExpandConstants(r.file) : StripAmp(r.desc));
-        std::wstring err;
-        if (!Execute(r, !HasFlag(r.flags, L"nowait"), false, err)) Log(L"Warning: " + err);
-    }
 
     std::vector<std::pair<wchar_t, std::wstring>> entries;
     ReadUninstallLog(g.installDir + L"\\uninstall.dat", entries);
@@ -3133,21 +3410,34 @@ static int DoUninstall() {
         else if (type == L'F' || type == L'W') files.push_back(path);  // W: written by the setup page
         else if (type != L'M') system.push_back({type, path});
     }
+    // Nothing has been changed yet, so this is where the user can still cancel.
+    if (!CheckFilesInUse(files, true)) return RESULT_CANCELLED;
+    bool ranTasks = false;
+    for (auto& r : cfg.uninstallRun) {
+        if (!ComponentsSelected(r.components) || !CheckPasses(r.check, r.file)) continue;
+        NotifyText(WM_APP_STATUS, L"Running uninstall tasks...");
+        NotifyText(WM_APP_FILE, r.desc.empty() ? ExpandConstants(r.file) : StripAmp(r.desc));
+        std::wstring err;
+        if (!Execute(r, !HasFlag(r.flags, L"nowait"), false, err)) Log(L"Warning: " + err);
+        ranTasks = true;
+    }
+    // [UninstallRun] may have started something that holds files; it has also
+    // changed the installation, so cancelling is no longer offered.
+    if (ranTasks) CheckFilesInUse(files, false);
     if (!system.empty()) {
         NotifyText(WM_APP_STATUS, L"Removing registry entries...");
         UndoSystemChanges(system);
     }
     NotifyText(WM_APP_STATUS, L"Removing files...");
     NotifyProgress(0);
+    bool skipAll = false;
     for (size_t i = 0; i < files.size(); ++i) {
         const std::wstring& path = files[i];
         NotifyText(WM_APP_FILE, path);
         if (g_inPlaceUninstall && IEquals(path, g.exePath)) continue;  // running copy; the caller deletes it
         if (!g_deferredExe.empty() && IEquals(path, g_deferredExe)) continue;  // stage 1, still running
         if (Exists(path)) {
-            SetFileAttributesW(path.c_str(), FILE_ATTRIBUTE_NORMAL);
-            bool ok = false;
-            for (int k = 0; k < 5 && !(ok = DeleteFileW(path.c_str()) != 0); ++k) Sleep(200);
+            bool ok = DeleteUninstallFile(path, skipAll);
             Log((ok ? L"Deleted: " : L"Could not delete: ") + path);
             if (!ok) g_uninstFailed.push_back(path);
         }
@@ -3537,8 +3827,11 @@ static int RunUninstaller(Args a) {
     // In-place runs skipped stage 1, which normally asks for confirmation.
     if (rc == -1 && g_inPlaceUninstall && !webPossible && box(confirmText, MB_YESNO | MB_ICONQUESTION) == IDNO) rc = 2;
     if (rc == -1) {  // classic uninstaller: remove now, then report with a message box
-        rc = DoUninstall() == RESULT_OK ? 0 : 1;
-        if (rc == 0) {
+        int r = DoUninstall();
+        rc = r == RESULT_OK ? 0 : r == RESULT_CANCELLED ? 2 : 1;
+        if (rc == 2) {
+            box(L"Uninstall was cancelled. " + g.appName + L" has not been removed.", MB_OK | MB_ICONINFORMATION);
+        } else if (rc == 0) {
             box(g.appName + L" was successfully removed from your computer.", MB_OK | MB_ICONINFORMATION);
         } else {
             std::wstring m = L"Uninstall complete.\n\nSome elements could not be removed. You can remove them manually:\n";

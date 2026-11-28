@@ -32,3 +32,11 @@ DATA, OR PROFITS; OR BUSINESS INTERRUPTION) HOWEVER CAUSED AND ON ANY
 THEORY OF LIABILITY, WHETHER IN CONTRACT, STRICT LIABILITY, OR TORT
 (INCLUDING NEGLIGENCE OR OTHERWISE) ARISING IN ANY WAY OUT OF THE USE
 OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
+
+--------------------------------------------------------------------------
+LZMA SDK 26.01 by Igor Pavlov (LZMA2 encoder and decoder, statically linked)
+https://www.7-zip.org/sdk.html
+--------------------------------------------------------------------------
+
+The LZMA SDK is placed in the public domain. No notice is required; it is
+listed here for information.

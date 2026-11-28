@@ -53,6 +53,9 @@ project defines. To keep test runs from touching anything real:
 - Remove the test install with `"<install folder>\uninstall.exe" /S`. It
   returns once the app has been removed, with exit code `0` (removed), `1`
   (failed or some items could not be removed) or `2` (cancelled).
+  Close the app first: a silent uninstall never asks about files in use. It
+  logs the programs using them ("Files are in use by:"), leaves those files
+  behind and returns `1`.
 
 Installer exit codes:
 

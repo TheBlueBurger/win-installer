@@ -24,7 +24,7 @@ CustomUIFallback=yes            ; yes: use the classic UI if WebView2 is unavail
   `UninstallCustomUI`, the uninstaller uses the classic message boxes.
   The two are independent: either, both or neither can be set.
 * A program without a web UI is built from a runtime that contains no
-  WebView2 code, so it is smaller (about 160 KB each).
+  WebView2 code, so it is smaller (about 140 KB each).
 * `UseCustomUI=no` (the **Use a web UI** checkbox in SetupBuilder) turns both
   web UIs off without clearing the folder settings.
 * The build log says which runtime each program got:
@@ -176,7 +176,16 @@ The page confirms with the user, may run any preparation through `exec` /
 
 * `setup.info` has `mode: "uninstall"` and `installDir` (the folder being removed).
 * Events: `progress`, `status`, `file`, then `done` with
-  `{ success, error, failed: [paths that could not be deleted] }`.
+  `{ success, cancelled, error, failed: [paths that could not be deleted] }`.
+* If programs are using the app's files, `uninstall()` first shows a native
+  dialog that lists them, over the page. If the user cancels there, nothing
+  has been changed (not even `[UninstallRun]` has run): `done` comes with
+  `cancelled: true`, and the page may call `uninstall()` again (the example
+  goes back to its confirm step). A page made for SetupBuilder 2.5 that does
+  not check `cancelled` shows its failure page with an empty `error`.
+* Anything the page itself removes (user data, say) is best removed after
+  `done` with `success: true`, as the example does, so that a cancelled
+  uninstall leaves it in place.
 * Closing the window before `uninstall()` simply exits; while removal runs it
   cannot be cancelled. `uninstall.exe /S` stays silent and never shows the page.
 * `{app}` refers to the installation being removed.

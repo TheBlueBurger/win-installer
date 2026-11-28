@@ -1319,6 +1319,8 @@ static LRESULT CALLBACK WebWndProc(HWND h, UINT msg, WPARAM wp, LPARAM lp) {
                               L",\"postInstall\":" + offered +
                               L",\"installDir\":" + JStr(g.installDir) + L"}");
         if (gw.cancelled && gw.closePending) DestroyWindow(h);
+        // A cancelled uninstall removed nothing (files in use): uninstall() may be called again.
+        if (gw.cancelled && gw.uninstallMode) gw.done = false;
         return 0;
     }
     case WM_CLOSE:

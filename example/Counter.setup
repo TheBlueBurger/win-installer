@@ -42,7 +42,7 @@ LicenseFile=LICENSE.txt
 ; Optional .ico file; default is the Windows software-installer icon
 ;SetupIcon=setup.ico
 WizardColor=#0058B0
-; lzms (best) | xpress_huff | xpress | mszip | none
+; lzms (default) | lzma2 (smallest) | xpress_huff | xpress | mszip | none
 Compression=lzms
 ; Windows cannot run an .exe of 4 GiB or more, so bigger installers are split
 ; automatically into CounterSetup-1.bin, -2.bin, ... (2 GB each) next to the

@@ -13,8 +13,10 @@ command-line compiler. The installers it produces have:
 - **An optional custom HTML/CSS/JavaScript UI**, for both the installer and
   the uninstaller, hosted in Microsoft Edge WebView2. It falls back to the
   classic UI if WebView2 is missing (see [docs/webui.md](docs/webui.md)).
-- **Strong compression** using the Windows Compression API (LZMS by default),
-  streamed in 64 MiB chunks with a CRC-32 check on each chunk.
+- **Strong compression**: LZMS from the Windows Compression API by default,
+  in 64 MiB chunks, or **LZMA2** as one stream with a large dictionary
+  (about 20% smaller for large apps). Every 64 MiB of data is checked against
+  a SHA-256 before it is used.
 - **No practical size limit.** Payloads that would push the `.exe` past the
   4 GiB limit Windows can run are split automatically into `setup-1.bin`,
   `setup-2.bin`, and so on.
@@ -27,7 +29,8 @@ command-line compiler. The installers it produces have:
 - **Silent installs** (`/S /DIR= /LOG= /NORUN`) with meaningful exit codes,
   and support for apps that update themselves (`/UPDATE`, `/WAITPID`).
 - **Rollback** if installation fails or is cancelled, including files an
-  update replaced, and Retry/Cancel when a file is in use.
+  update replaced, and Retry/Cancel when a file is in use. The uninstaller
+  lists the programs that are using the app's files and can close them.
 - **Per-user** (no UAC) or **all-users** (elevated) installs, or let the user
   choose.
 - **Registry entries, file associations and URL protocols**, and adding a
@@ -190,6 +193,8 @@ after `uninstall.exe /S` is safe.
 
 ### Updating from the app
 
+[docs/updates.md](docs/updates.md) is the full guide to shipping new versions.
+
 SetupBuilder has no update checker, but an app can update itself with a newer
 setup. Run on top of an existing install, setup reuses its folder and updates
 the Settings > Apps entry. On a PC without the app it does a normal first
@@ -256,6 +261,7 @@ tools/                 Helper scripts
 ## Documentation
 
 - [docs/project-file.md](docs/project-file.md): complete `.setup` reference
+- [docs/updates.md](docs/updates.md): shipping new versions of your app (what to keep the same, what an update does, updating from inside the app, testing an update)
 - [docs/webui.md](docs/webui.md): building custom HTML installer and uninstaller pages
 - [docs/architecture.md](docs/architecture.md): how installers are put
   together (payload format, slicing, uninstall flow, registry use, WebView2
@@ -288,8 +294,8 @@ dependency before using it for important software.
 ## License
 
 SetupBuilder is released under the [MIT License](LICENSE). Installers you
-build with it are yours to license as you wish. They do include the WebView2
-loader notice described below.
+build with it are yours to license as you wish. Those with a web UI include
+third-party code whose notice must go with them, as described below.
 
 ## Third-party software
 
@@ -301,3 +307,8 @@ binary redistributions. See
 [dist/THIRD-PARTY-NOTICES.txt](dist/THIRD-PARTY-NOTICES.txt), and include that
 notice with installers you distribute. Installers whose setup and uninstaller
 both use the classic UI do not contain the loader.
+
+SetupBuilder and its installers also contain the LZMA2 encoder and decoder
+from the **[LZMA SDK](https://www.7-zip.org/sdk.html)** by Igor Pavlov, which
+is in the public domain: no notice is required. `build.cmd` downloads the SDK
+source and checks it against a pinned SHA-256.

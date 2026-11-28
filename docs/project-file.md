@@ -32,7 +32,7 @@ Errors are reported with their line number, for example
 | `AppPublisher` | | Publisher (version info, Settings > Apps) |
 | `AppCopyright` | | Copyright (version info) |
 | `AppURL` | | Support link shown in Settings > Apps |
-| `AppId` | `AppName` | Name of the Settings > Apps registry key. **Keep it identical across versions** so upgrades replace the existing entry and reuse the previous install folder. Must not contain `\` or `/` |
+| `AppId` | `AppName` | Name of the Settings > Apps registry key. **Keep it identical across versions** so upgrades replace the existing entry and reuse the previous install folder (see [updates.md](updates.md)). Must not contain `\` or `/` |
 | `DefaultDirName` | `{userpf}\<AppName>` (user), `{pf}\<AppName>` (global), `{autopf}\<AppName>` (prefer…) | Suggested install folder ([constants](#constants) allowed) |
 | `InstallScope` | `user` | Who the app is installed for. See [Install scope](#install-scope) |
 | `PrivilegesRequired` | | Older form of `InstallScope`: `lowest` = `user`, `admin` = `global`. Used only when `InstallScope` is not set |
@@ -43,7 +43,9 @@ Errors are reported with their line number, for example
 | `InfoBeforeFile` | | `.txt` or `.rtf` shown on an Information page |
 | `SetupIcon` | Windows "software installer" icon | `.ico` file for the installer, the uninstaller and the wizard |
 | `WizardColor` | `#005AB4` | Color of the wizard's side panel, as `#RRGGBB`. Also passed to web UIs |
-| `Compression` | `lzms` | `lzms` (best), `xpress_huff`, `xpress` (fastest), `mszip`, `none`. Chunks that do not shrink are stored |
+| `Compression` | `lzms` | `lzms`, `lzma2` (smallest), `xpress_huff`, `xpress` (fastest), `mszip`, `none`. The Windows algorithms compress 64 MiB chunks separately, and chunks that do not shrink are stored. `lzma2` compresses everything as one stream with a large dictionary, so it finds repeats across the archive: for large installers it is usually clearly smaller than `lzms` (about 20% for a 660 MB game collection). Building is slower (about 2 minutes for that collection), and extracting needs about the dictionary size in memory. See [LZMA2 options](#lzma2-options) |
+| `Lzma2Level` | `9` | With `Compression=lzma2`: 1 (fastest) to 9 (smallest) |
+| `Lzma2Dictionary` | `128` | With `Compression=lzma2`: dictionary size in MB (1-1536). Setup needs about this much memory to extract. For less data it is cut to about the data size |
 | `HardLinks` | `no` | Files with identical content are always packed once. With `yes`, the installer also installs the copies as NTFS hard links to one file, so they take disk space once. Copies are made instead for files under 64 KB, files with `onlyifdoesntexist` or `uninsneveruninstall`, files that programs often write to (`.ini`, `.json`, `.xml`, `.txt`, `.sav` and similar), files in different root folders, and when a link is not possible (for example a different drive). Updates replace a linked file without changing the other links |
 | `DiskSliceSize` | empty: automatic | Size in MB (1-4095) of external data files. When empty, data stays in the `.exe` unless that would exceed Windows' 4 GiB executable limit; it is then split into 2 GiB slices |
 | `AllowChangeDir` | `yes` | Show the install location page |
@@ -57,6 +59,24 @@ Errors are reported with their line number, for example
 | `CustomUIFallback` | `yes` | `yes`: use the classic UI when WebView2 is unavailable. `no`: tell the user WebView2 is required and offer to download it |
 
 Boolean values accept `yes`/`no`, `true`/`false` or `1`/`0`.
+
+### LZMA2 options
+
+```ini
+Compression=lzma2
+Lzma2Level=9          ; 1-9
+Lzma2Dictionary=128   ; MB, 1-1536
+```
+
+The dictionary decides how far back LZMA2 looks for repeated data, and also
+how much memory setup needs while extracting: about the dictionary size, or
+less when the data is smaller. A larger dictionary helps when the same data
+occurs far apart, as with copies of one game in several versions: 256 MB
+packed a 660 MB collection 3% smaller than 128 MB, 64 MB 13% larger.
+Building needs about 11 times the dictionary size in memory (1.4 GB for 128 MB).
+
+The level and dictionary can also be set on the **Options** tab in
+SetupBuilder.
 
 ### Install scope
 

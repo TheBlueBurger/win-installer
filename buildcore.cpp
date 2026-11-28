@@ -11,7 +11,12 @@
 #include <deque>
 #include <future>
 #include <set>
+#include <condition_variable>
+#include <mutex>
 #include <thread>
+// LZMA SDK (deps\lzma\C, public domain), linked statically (build.cmd)
+#include "Lzma2Enc.h"
+#include "Lzma2Dec.h"
 
 #pragma comment(lib, "cabinet.lib")
 #pragma comment(lib, "bcrypt.lib")
@@ -25,7 +30,7 @@ namespace sb {
 const wchar_t* const kSetupKeys[] = {
     L"AppId", L"AppName", L"AppVersion", L"AppPublisher", L"AppCopyright", L"AppURL", L"DefaultDirName",
     L"InstallScope", L"PrivilegesRequired", L"MinVersion", L"AddToPath", L"OutputFile", L"LicenseFile", L"InfoBeforeFile", L"SetupIcon", L"WizardColor",
-    L"Compression", L"DiskSliceSize", L"HardLinks", L"Uninstaller", L"CreateUninstallRegKey", L"AllowChangeDir",
+    L"Compression", L"Lzma2Level", L"Lzma2Dictionary", L"DiskSliceSize", L"HardLinks", L"Uninstaller", L"CreateUninstallRegKey", L"AllowChangeDir",
     L"UseCustomUI", L"CustomUI", L"CustomUIFallback", L"CustomUISize", L"UninstallCustomUI", L"UninstallCustomUISize"};
 const size_t kSetupKeyCount = sizeof(kSetupKeys) / sizeof(kSetupKeys[0]);
 
@@ -600,7 +605,6 @@ static Compressed CompressChunk(std::vector<BYTE> raw, DWORD alg) {
         c.data = std::move(best);
     }
     c.info.compSize = (uint32_t)c.data.size();
-    c.info.crc32 = Crc32(c.data.data(), c.data.size());
     if (!Sha256(c.data.data(), c.data.size(), c.info.sha256)) Fail(L"Cannot compute a chunk hash.");
     return c;
 }
@@ -705,16 +709,60 @@ private:
     std::vector<std::wstring> files_;
 };
 
+// Compression=lzma2 settings (Lzma2Level, Lzma2Dictionary).
+struct Lzma2Options {
+    int level = 9;
+    UInt32 dictMB = 128;  // dictionary in MB: setup needs this much memory (less for a smaller payload)
+};
+
+// Incremental SHA-256 (Windows 10 and later: no algorithm handle to open).
+class Sha256Stream {
+public:
+    Sha256Stream() {
+        if (!BCRYPT_SUCCESS(BCryptCreateHash(BCRYPT_SHA256_ALG_HANDLE, &h_, nullptr, 0, nullptr, 0, 0))) h_ = nullptr;
+    }
+    ~Sha256Stream() { if (h_) BCryptDestroyHash(h_); }
+    Sha256Stream(const Sha256Stream&) = delete;
+    Sha256Stream& operator=(const Sha256Stream&) = delete;
+    void Add(const void* p, size_t n) {
+        while (n) {
+            ULONG take = (ULONG)std::min<size_t>(n, 1u << 30);
+            if (!h_ || !BCRYPT_SUCCESS(BCryptHashData(h_, (PUCHAR)p, take, 0))) Fail(L"Cannot compute a SHA-256 hash.");
+            p = (const BYTE*)p + take;
+            n -= take;
+        }
+    }
+    std::vector<BYTE> Finish() {
+        std::vector<BYTE> d(32);
+        if (!h_ || !BCRYPT_SUCCESS(BCryptFinishHash(h_, d.data(), 32, 0))) Fail(L"Cannot compute a SHA-256 hash.");
+        return d;
+    }
+
+private:
+    BCRYPT_HASH_HANDLE h_ = nullptr;
+};
+
 class PayloadWriter {
 public:
-    PayloadWriter(DataSink& sink, HANDLE exe, const std::wstring& path, DWORD alg, ULONGLONG total, const BuildCallbacks& cb)
+    PayloadWriter(DataSink& sink, HANDLE exe, const std::wstring& path, DWORD alg, ULONGLONG total, const BuildCallbacks& cb,
+                  const Lzma2Options& lopt = Lzma2Options())
         : sink_(sink), out_(exe), path_(path), alg_(alg), total_(total), cb_(cb) {
         unsigned hw = std::max(1u, std::thread::hardware_concurrency());
         maxPending_ = std::min<size_t>(hw, 4);
-        buf_.reserve(kChunkSize);
+        if (alg_ == kAlgLzma2) {
+            try {
+                StartLzma2(lopt);
+            } catch (...) {  // the destructor does not run for a constructor that throws
+                if (enc_) Lzma2Enc_Destroy(enc_);
+                if (decReady_) Lzma2Dec_Free(&dec_, &kLzAlloc);
+                throw;
+            }
+        }
+        else buf_.reserve(kChunkSize);
     }
 
     void Write(const void* data, size_t n) {
+        if (alg_ == kAlgLzma2) { WriteLzma2(data, n); return; }
         const BYTE* p = (const BYTE*)data;
         while (n) {
             size_t take = std::min<size_t>(n, kChunkSize - buf_.size());
@@ -735,6 +783,7 @@ public:
 
     // Writes the chunk table and footer; returns their SHA-256 (see kBindMarker).
     std::vector<BYTE> Finish() {
+        if (alg_ == kAlgLzma2) FinishLzma2();
         if (!buf_.empty()) Submit();
         while (!pending_.empty()) WriteFront();
         sink_.Finish();
@@ -766,9 +815,243 @@ public:
 
     ~PayloadWriter() {
         for (auto& f : pending_) if (f.valid()) f.wait();  // never leave compressor threads running
+        StopEncoder();
+        if (enc_) Lzma2Enc_Destroy(enc_);
+        if (decReady_) Lzma2Dec_Free(&dec_, &kLzAlloc);
     }
 
 private:
+    // ---- LZMA2: one stream, written as verification blocks (see kAlgLzma2) ----
+    // The LZMA SDK encoder pulls its input, so it runs on its own thread: Write
+    // queues the tar data, and the encoder's output is cut into blocks there.
+    struct LzIn { ISeqInStream vt; PayloadWriter* self; };
+    struct LzOut { ISeqOutStream vt; PayloadWriter* self; };
+    static void* LzAlloc(ISzAllocPtr, size_t n) { return malloc(n); }
+    static void LzFree(ISzAllocPtr, void* p) { free(p); }
+    static constexpr ISzAlloc kLzAlloc = {LzAlloc, LzFree};
+    static constexpr size_t kQueueBuf = 4u << 20, kQueueMax = 64u << 20;
+
+    void StartLzma2(const Lzma2Options& o) {
+        enc_ = Lzma2Enc_Create(&kLzAlloc, &kLzAlloc);
+        if (!enc_) Fail(L"Not enough memory for LZMA2 compression.");
+        CLzma2EncProps props;
+        Lzma2EncProps_Init(&props);
+        props.lzmaProps.level = o.level;
+        props.lzmaProps.dictSize = o.dictMB << 20;
+        props.lzmaProps.reduceSize = total_;  // a smaller dictionary for a smaller payload (less memory in setup)
+        props.lzmaProps.numThreads = 2;       // the match finder runs on a second thread
+        props.blockSize = LZMA2_ENC_PROPS_BLOCK_SIZE_SOLID;  // one stream: blocks would lose matches across them
+        props.numBlockThreads_Max = 1;
+        props.numTotalThreads = 2;
+        Lzma2EncProps_Normalize(&props);
+        if (Lzma2Enc_SetProps(enc_, &props) != SZ_OK) Fail(L"Invalid LZMA2 settings (Lzma2Level, Lzma2Dictionary).");
+        Lzma2Enc_SetDataSize(enc_, total_);
+        BYTE prop = Lzma2Enc_WriteProperties(enc_);
+        Lzma2Dec_CONSTRUCT(&dec_);
+        if (Lzma2Dec_Allocate(&dec_, prop, &kLzAlloc) != SZ_OK) Fail(L"Not enough memory for LZMA2 compression.");
+        decReady_ = true;
+        Lzma2Dec_Init(&dec_);
+        check_.resize(1u << 20);
+        block_.reserve(kChunkSize);
+        block_.push_back(prop);  // the stream starts with its property byte
+        skip_ = 1;
+        dictUsed_ = prop >= 40 ? 0xFFFFFFFFu : (UInt32)(2 | (prop & 1)) << (prop / 2 + 11);  // as the decoder sees it
+        inBuf_.reserve(kQueueBuf);
+        encoder_ = std::thread([this] { RunEncoder(); });
+    }
+
+    void RunEncoder() {
+        LzIn in = {{&LzRead}, this};
+        LzOut out = {{&LzWrite}, this};
+        SRes r = Lzma2Enc_Encode2(enc_, &out.vt, nullptr, nullptr, &in.vt, nullptr, 0, nullptr);
+        std::lock_guard<std::mutex> lock(m_);
+        encResult_ = r;
+        encDone_ = true;
+        cv_.notify_all();
+    }
+
+    static SRes LzRead(ISeqInStreamPtr p, void* buf, size_t* size) {
+        PayloadWriter* w = ((const LzIn*)p)->self;
+        std::unique_lock<std::mutex> lock(w->m_);
+        while (w->queue_.empty() && !w->eof_ && !w->abort_) w->cv_.wait(lock);
+        if (w->abort_) { *size = 0; return SZ_ERROR_READ; }
+        if (w->queue_.empty()) { *size = 0; return SZ_OK; }  // end of the input
+        std::vector<BYTE>& front = w->queue_.front();
+        size_t n = std::min(*size, front.size() - w->frontPos_);
+        memcpy(buf, front.data() + w->frontPos_, n);
+        w->frontPos_ += n;
+        if (w->frontPos_ == front.size()) {
+            w->queued_ -= front.size();
+            w->queue_.pop_front();
+            w->frontPos_ = 0;
+            w->cv_.notify_all();
+        }
+        *size = n;
+        return SZ_OK;
+    }
+
+    static size_t LzWrite(ISeqOutStreamPtr p, const void* data, size_t n) {
+        PayloadWriter* w = ((const LzOut*)p)->self;
+        {
+            std::lock_guard<std::mutex> lock(w->m_);
+            if (w->abort_) return 0;  // cancelled: stop now rather than finish the queued input
+        }
+        try {
+            w->AppendCompressed((const BYTE*)data, n);
+            return n;
+        } catch (...) {
+            std::lock_guard<std::mutex> lock(w->m_);
+            if (!w->encError_) w->encError_ = std::current_exception();
+            w->abort_ = true;
+            w->cv_.notify_all();
+            return 0;  // the encoder stops with SZ_ERROR_WRITE
+        }
+    }
+
+    void WriteLzma2(const void* data, size_t n) {
+        rawHash_.Add(data, n);
+        fed_ += n;
+        rawDone_ += n;
+        const BYTE* p = (const BYTE*)data;
+        while (n) {
+            size_t take = std::min(n, kQueueBuf - inBuf_.size());
+            inBuf_.insert(inBuf_.end(), p, p + take);
+            p += take;
+            n -= take;
+            if (inBuf_.size() == kQueueBuf) QueueInput();
+        }
+        if (rawDone_ - lastReport_ >= (8u << 20)) {
+            lastReport_ = rawDone_;
+            if (cb_.progress) cb_.progress(std::min(rawDone_, total_), total_);
+            if (cb_.cancel && *cb_.cancel) throw BuildError{L"Build cancelled."};
+        }
+    }
+
+    void QueueInput() {
+        std::unique_lock<std::mutex> lock(m_);
+        while (queued_ >= kQueueMax && !encDone_ && !abort_) cv_.wait(lock);
+        if (encError_) std::rethrow_exception(encError_);
+        if (encDone_ && encResult_ == SZ_ERROR_MEM)
+            Fail(L"Not enough memory for LZMA2 compression with a %u MB dictionary (it needs about 11 times that). Set a smaller Lzma2Dictionary.",
+                 (unsigned)(dictUsed_ >> 20));
+        if (encDone_ || abort_) Fail(L"LZMA2 compression failed (error %d).", (int)encResult_);
+        queued_ += inBuf_.size();
+        queue_.push_back(std::move(inBuf_));
+        inBuf_ = std::vector<BYTE>();
+        inBuf_.reserve(kQueueBuf);
+        cv_.notify_all();
+    }
+
+    // Called on the encoder thread only (and after it has finished).
+    void AppendCompressed(const BYTE* p, size_t n) {
+        while (n) {
+            size_t take = std::min(n, (size_t)kChunkSize - block_.size());
+            block_.insert(block_.end(), p, p + take);
+            p += take;
+            n -= take;
+            if (block_.size() == kChunkSize) EmitBlock();
+        }
+    }
+
+    // A verification block: written to the payload, listed in the table, and
+    // decoded again, so the build fails if the stream does not reproduce the input.
+    void EmitBlock() {
+        if (block_.empty()) return;
+        ChunkInfo info = {};
+        info.compSize = (uint32_t)block_.size();
+        if (!Sha256(block_.data(), block_.size(), info.sha256)) Fail(L"Cannot compute a block hash.");
+        sink_.Write(block_.data(), block_.size());
+        infos_.push_back(info);
+        const BYTE* in = block_.data() + skip_;
+        size_t left = block_.size() - skip_;
+        skip_ = 0;
+        while (left) {
+            if (decFinished_) Fail(L"LZMA2 verification failed: data after the end of the stream");
+            SizeT outLen = check_.size(), inLen = left;
+            ELzmaStatus status;
+            if (Lzma2Dec_DecodeToBuf(&dec_, check_.data(), &outLen, in, &inLen, LZMA_FINISH_ANY, &status) != SZ_OK)
+                Fail(L"LZMA2 verification failed: the stream cannot be decoded");
+            in += inLen;
+            left -= inLen;
+            decFinished_ = status == LZMA_STATUS_FINISHED_WITH_MARK;
+            checkHash_.Add(check_.data(), outLen);
+            checked_ += outLen;
+            if (!inLen && !outLen && !decFinished_) Fail(L"LZMA2 verification failed: the decoder is stuck");
+        }
+        block_.clear();
+    }
+
+    void FinishLzma2() {
+        if (!inBuf_.empty()) QueueInput();
+        {
+            std::lock_guard<std::mutex> lock(m_);
+            eof_ = true;
+            cv_.notify_all();
+        }
+        // Up to kQueueMax of input may still be compressing: stay cancellable.
+        {
+            std::unique_lock<std::mutex> lock(m_);
+            while (!encDone_) {
+                cv_.wait_for(lock, std::chrono::milliseconds(200));
+                if (!encDone_ && cb_.cancel && *cb_.cancel) {
+                    lock.unlock();
+                    StopEncoder();
+                    throw BuildError{L"Build cancelled."};
+                }
+            }
+        }
+        encoder_.join();
+        if (encError_) std::rethrow_exception(encError_);
+        if (encResult_ == SZ_ERROR_MEM)
+            Fail(L"Not enough memory for LZMA2 compression with a %u MB dictionary (it needs about 11 times that). Set a smaller Lzma2Dictionary.",
+                 (unsigned)(dictUsed_ >> 20));
+        if (encResult_ != SZ_OK) Fail(L"LZMA2 compression failed (error %d).", (int)encResult_);
+        EmitBlock();
+        while (!decFinished_) {  // the decoder may still hold output
+            SizeT outLen = check_.size(), inLen = 0;
+            ELzmaStatus status;
+            if (Lzma2Dec_DecodeToBuf(&dec_, check_.data(), &outLen, nullptr, &inLen, LZMA_FINISH_ANY, &status) != SZ_OK || !outLen)
+                Fail(L"LZMA2 verification failed: the stream is incomplete");
+            decFinished_ = status == LZMA_STATUS_FINISHED_WITH_MARK;
+            checkHash_.Add(check_.data(), outLen);
+            checked_ += outLen;
+        }
+        if (checked_ != rawDone_ || rawHash_.Finish() != checkHash_.Finish())
+            Fail(L"LZMA2 verification failed: the compressed data does not reproduce the input");
+        if (cb_.progress) cb_.progress(std::min(rawDone_, total_), total_);
+    }
+
+    void StopEncoder() {
+        if (!encoder_.joinable()) return;
+        {
+            std::lock_guard<std::mutex> lock(m_);
+            abort_ = true;
+            cv_.notify_all();
+        }
+        encoder_.join();
+    }
+
+    CLzma2EncHandle enc_ = nullptr;
+    CLzma2Dec dec_ = {};
+    bool decReady_ = false, decFinished_ = false;
+    std::thread encoder_;
+    std::mutex m_;
+    std::condition_variable cv_;
+    std::deque<std::vector<BYTE>> queue_;
+    size_t queued_ = 0, frontPos_ = 0, skip_ = 0;
+    bool eof_ = false, abort_ = false, encDone_ = false;
+    SRes encResult_ = SZ_OK;
+    std::exception_ptr encError_;
+    std::vector<BYTE> inBuf_, check_, block_;
+    Sha256Stream rawHash_, checkHash_;
+    ULONGLONG checked_ = 0, lastReport_ = 0;
+    UInt32 dictUsed_ = 0;
+
+public:
+    UInt32 DictionaryUsed() const { return dictUsed_; }
+
+private:
+
     void Submit() {
         if (cb_.cancel && *cb_.cancel) throw BuildError{L"Build cancelled."};
         pending_.push_back(std::async(std::launch::async, CompressChunk, std::move(buf_), alg_));
@@ -1218,8 +1501,10 @@ static void WriteResources(const std::wstring& exe, const std::vector<NewRes>& a
 
 // webUi: the runtime with the WebView2 web UI (STUB); otherwise the smaller
 // classic-only runtime (STUBLITE), which contains no WebView2 code.
-static void WriteStub(const std::wstring& path, bool webUi) {
-    HRSRC r = FindResourceW(nullptr, webUi ? L"STUB" : L"STUBLITE", RT_RCDATA);
+// uninstaller: the variant without the LZMA2 decoder (UNSTUB, UNSTUBLITE), as
+// an uninstaller has no payload to decompress.
+static void WriteStub(const std::wstring& path, bool webUi, bool uninstaller) {
+    HRSRC r = FindResourceW(nullptr, webUi ? (uninstaller ? L"UNSTUB" : L"STUB") : (uninstaller ? L"UNSTUBLITE" : L"STUBLITE"), RT_RCDATA);
     if (!r) Fail(L"The installer runtime is missing from this program");
     const BYTE* stub = (const BYTE*)LockResource(LoadResource(nullptr, r));
     Handle h(CreateFileW(path.c_str(), GENERIC_WRITE, 0, nullptr, CREATE_ALWAYS, 0, nullptr));
@@ -1287,7 +1572,25 @@ BuildResult Build(const Project& p, const std::wstring& outputOverride, const Bu
     else if (comp == L"xpress") alg = COMPRESS_ALGORITHM_XPRESS;
     else if (comp == L"mszip") alg = COMPRESS_ALGORITHM_MSZIP;
     else if (comp == L"none") alg = 0;
-    else Fail(L"%s: Compression must be lzms, xpress_huff, xpress, mszip or none", at(L"Compression").c_str());
+    else if (comp == L"lzma2") alg = kAlgLzma2;
+    else Fail(L"%s: Compression must be lzms, lzma2, xpress_huff, xpress, mszip or none", at(L"Compression").c_str());
+    Lzma2Options lopt;
+    {
+        auto number = [&](const wchar_t* key, int lo, int hi, int def) {
+            std::wstring v = Trim(p.Get(key));
+            if (v.empty()) return def;
+            wchar_t* endp = nullptr;
+            long n = wcstol(v.c_str(), &endp, 10);
+            if (*endp || n < lo || n > hi) Fail(L"%s: %s must be a number from %d to %d", at(key).c_str(), key, lo, hi);
+            return (int)n;
+        };
+        if (alg == kAlgLzma2) {  // validated only when they are used
+            lopt.level = number(L"Lzma2Level", 1, 9, 9);
+            lopt.dictMB = (UInt32)number(L"Lzma2Dictionary", 1, 1536, 128);
+        } else
+            for (const wchar_t* k : {L"Lzma2Level", L"Lzma2Dictionary"})
+                if (!p.Get(k).empty()) log(std::wstring(L"Note: ") + k + L" is ignored because Compression is not lzma2");
+    }
 
     std::wstring color = p.Get(L"WizardColor");
     if (!color.empty() && (color.size() != 7 || color[0] != L'#' ||
@@ -1598,7 +1901,8 @@ BuildResult Build(const Project& p, const std::wstring& outputOverride, const Bu
             blob.insert(blob.end(), data.begin(), data.end());
         }
         std::vector<BYTE> packed;
-        DWORD uiAlg = alg;
+        // The web UI is read with the Windows Compression API: lzma2 setups pack it with LZMS.
+        DWORD uiAlg = alg == kAlgLzma2 ? COMPRESS_ALGORITHM_LZMS : alg;
         if (!uiAlg || !CompressWith(uiAlg, 0, blob.data(), blob.size(), packed) || packed.size() >= blob.size()) {
             uiAlg = 0;
             packed = blob;
@@ -1655,7 +1959,7 @@ BuildResult Build(const Project& p, const std::wstring& outputOverride, const Bu
     if (cfg.GetBool(L"Uninstaller", true)) {
         log(L"Creating uninstaller");
         TempFile un{output + L".uninst.tmp"};
-        WriteStub(un.path, !uninstallUi.empty());
+        WriteStub(un.path, !uninstallUi.empty(), true);
         if (uninstallUi.empty()) log(L"Uninstaller runtime: classic UI only (no WebView2)");
         Config unCfg = cfg;
         unCfg.values[L"Mode"] = L"uninstall";
@@ -1683,14 +1987,16 @@ BuildResult Build(const Project& p, const std::wstring& outputOverride, const Bu
 
     // ---- Installer executable + appended payload ---------------------------
     TempFile tmp{output + L".tmp"};
-    WriteStub(tmp.path, installerWeb);
+    WriteStub(tmp.path, installerWeb, false);
     if (!installerWeb) log(L"Installer runtime: classic UI only (no WebView2)");
     WriteResources(tmp.path, res);
 
     // Slice files of an earlier build are replaced or deleted only once the new
     // installer is complete (DataSink::Commit).
 
-    log(L"Compressing " + std::to_wstring(files.size()) + L" file(s), " + FormatSize(filesSize) + L" (" + comp + L")");
+    std::wstring compText = comp;
+    if (alg == kAlgLzma2) compText = L"lzma2 level " + std::to_wstring(lopt.level);
+    log(L"Compressing " + std::to_wstring(files.size()) + L" file(s), " + FormatSize(filesSize) + L" (" + compText + L")");
     ULONGLONG payloadSize;
     std::vector<std::wstring> sliceFiles;
     {
@@ -1701,7 +2007,9 @@ BuildResult Build(const Project& p, const std::wstring& outputOverride, const Bu
         ULONGLONG total = filesSize + files.size() * 1536ull + 1024;
         DataSink sink(out.h, tmp.path, (ULONGLONG)end.QuadPart, slicePrefix, sliceSize);
         {
-            PayloadWriter w(sink, out.h, tmp.path, alg, total, cb);
+            PayloadWriter w(sink, out.h, tmp.path, alg, total, cb, lopt);
+            if (alg == kAlgLzma2)
+                log(L"LZMA2 dictionary: " + FormatSize(w.DictionaryUsed()) + L" (setup needs about this much memory to unpack)");
             for (size_t i = 0; i < files.size(); ++i) {
                 auto& f = files[i];
                 if (pack[i].linkTo)

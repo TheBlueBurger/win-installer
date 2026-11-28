@@ -1,8 +1,8 @@
-SetupBuilder 2.5.1
+SetupBuilder 2.6.0
 ================
 
 SetupBuilder creates single-file Windows installers with a classic setup
-wizard or your own HTML user interface, LZMS compression, shortcuts,
+wizard or your own HTML user interface, LZMS or LZMA2 compression, shortcuts,
 post-install programs, an uninstaller and an entry in Settings > Apps.
 
 Getting started
@@ -27,6 +27,12 @@ Installers you build accept:
   /ALLUSERS  /CURRENTUSER  /COMPONENTS="a,b"  /NATIVEUI  /WEBDEVTOOLS  /?
 Exit codes: 0 success, 1 failed, 2 cancelled, 3 not installed (/UPDATE).
 
+Shipping updates
+----------------
+docs\updates.md explains how to release new versions of your app: what to keep
+the same between versions, what an update does, and how an app can update
+itself.
+
 Web user interfaces
 -------------------
 docs\webui.md describes the window.setup API available to custom installer and
@@ -35,6 +41,6 @@ starting points.
 
 Third-party notices
 -------------------
-SetupBuilder, and the installers it builds with a web UI, contain the
-Microsoft Edge WebView2 loader. See THIRD-PARTY-NOTICES.txt; include that
-notice with installers you distribute.
+SetupBuilder contains the Microsoft Edge WebView2 loader, and so do installers
+with a web UI. See THIRD-PARTY-NOTICES.txt; include that notice with those
+installers. The LZMA SDK (LZMA2) is public domain and needs no notice.

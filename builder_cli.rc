@@ -3,13 +3,16 @@
 1 ICON "builder.ico"
 
 // The installer runtimes that SetupBuilder copies and customises:
-// STUB has the web UI (WebView2), STUBLITE only the classic wizard.
+// STUB has the web UI (WebView2), STUBLITE only the classic wizard. The UN variants
+// have no LZMA2 decoder; they are used for uninstallers, which unpack nothing.
 STUB RCDATA "build\\stub.exe"
 STUBLITE RCDATA "build\\stub_lite.exe"
+UNSTUB RCDATA "build\\unstub.exe"
+UNSTUBLITE RCDATA "build\\unstub_lite.exe"
 
 VS_VERSION_INFO VERSIONINFO
- FILEVERSION 2,5,1,0
- PRODUCTVERSION 2,5,1,0
+ FILEVERSION 2,6,0,0
+ PRODUCTVERSION 2,6,0,0
  FILEFLAGSMASK VS_FFI_FILEFLAGSMASK
  FILEOS VOS_NT_WINDOWS32
  FILETYPE VFT_APP
@@ -19,9 +22,9 @@ BEGIN
         BLOCK "040904b0"
         BEGIN
             VALUE "FileDescription", "SetupBuilder command-line compiler"
-            VALUE "FileVersion", "2.5.1.0"
+            VALUE "FileVersion", "2.6.0.0"
             VALUE "ProductName", "SetupBuilder"
-            VALUE "ProductVersion", "2.5.1.0"
+            VALUE "ProductVersion", "2.6.0.0"
             VALUE "OriginalFilename", "SetupBuilderCmd.exe"
         END
     END
