@@ -1864,9 +1864,28 @@ BuildResult Build(const Project& p, const std::wstring& outputOverride, const Bu
 
     // ---- Resources --------------------------------------------------------
     std::vector<NewRes> res;
-    auto configRes = [](const Config& c) {
+    // Texts are compressed with whichever Compression API algorithm makes them
+    // smallest (the stub reads them with GetTextRes), or stored as they are.
+    auto packText = [](std::vector<BYTE> raw) {
+        std::vector<BYTE> best, trial;
+        DWORD bestAlg = 0;
+        for (DWORD a : {COMPRESS_ALGORITHM_MSZIP, COMPRESS_ALGORITHM_XPRESS_HUFF, COMPRESS_ALGORITHM_LZMS})
+            if (CompressWith(a, 0, raw.data(), raw.size(), trial) && (!bestAlg || trial.size() < best.size())) {
+                best.swap(trial);
+                bestAlg = a;
+            }
+        if (!bestAlg || sizeof(UiHeader) + best.size() >= raw.size()) return raw;
+        UiHeader h = {};
+        memcpy(h.magic, kTextMagic, 4);
+        h.algorithm = bestAlg;
+        h.rawSize = raw.size();
+        std::vector<BYTE> out((BYTE*)&h, (BYTE*)&h + sizeof(h));
+        out.insert(out.end(), best.begin(), best.end());
+        return out;
+    };
+    auto configRes = [&](const Config& c) {
         std::wstring t = L"\xFEFF" + c.Serialize();  // BOM: decoded as UTF-16 by the stub
-        return NewRes{RT_RCDATA, kResConfig, std::vector<BYTE>((BYTE*)t.data(), (BYTE*)t.data() + t.size() * sizeof(wchar_t))};
+        return NewRes{RT_RCDATA, kResConfig, packText(std::vector<BYTE>((BYTE*)t.data(), (BYTE*)t.data() + t.size() * sizeof(wchar_t)))};
     };
     res.push_back(configRes(cfg));
     for (auto [key, name] : {std::pair{L"LicenseFile", kResLicense}, std::pair{L"InfoBeforeFile", kResInfo}}) {
@@ -1875,7 +1894,10 @@ BuildResult Build(const Project& p, const std::wstring& outputOverride, const Bu
         std::vector<BYTE> d;
         if (!ReadAll(ResolvePath(p, f), d)) Fail(L"%s: cannot read \"%s\"", at(key).c_str(), f.c_str());
         if (d.empty()) Fail(L"%s: \"%s\" is empty", at(key).c_str(), f.c_str());
-        res.push_back({RT_RCDATA, name, d});
+        if (d.size() > kMaxTextSize) Fail(L"%s: \"%s\" is larger than 64 MB", at(key).c_str(), f.c_str());
+        std::vector<BYTE> packed = packText(d);
+        if (packed.size() < d.size()) log(std::wstring(key) + L": " + FormatSize(d.size()) + L" -> " + FormatSize(packed.size()));
+        res.push_back({RT_RCDATA, name, std::move(packed)});
     }
     // Optional web UIs: every file under the folder, served by the stub at https://setup.local/.
     // CustomUI is packed into the installer, UninstallCustomUI into uninstall.exe.

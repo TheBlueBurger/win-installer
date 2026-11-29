@@ -287,8 +287,10 @@ static std::wstring RtfToText(const BYTE* d, DWORD n) {
 // Data handed to the page as setup.info
 // ===========================================================================
 static std::wstring TextDocJson(const wchar_t* res) {
-    const BYTE* d; DWORD n;
-    if (!GetRes(res, d, n)) return L"null";
+    std::vector<BYTE> buf;
+    if (!GetTextRes(res, buf) || buf.empty()) return L"null";
+    const BYTE* d = buf.data();
+    DWORD n = (DWORD)buf.size();
     if (n >= 5 && memcmp(d, "{\\rtf", 5) == 0)
         return L"{\"format\":\"rtf\",\"text\":" + JStr(RtfToText(d, n)) + L",\"rtf\":" + JStr(DecodeText(d, n)) + L"}";
     return L"{\"format\":\"text\",\"text\":" + JStr(DecodeText(d, n)) + L"}";

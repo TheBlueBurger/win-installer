@@ -110,6 +110,11 @@ struct UiHeader {
 #pragma pack(pop)
 constexpr char kUiMagic[4] = {'S', 'P', 'U', 'I'};
 constexpr uint64_t kMaxUiSize = 256ull << 20;
+
+// CONFIG, LICENSE and INFO resources: either the raw text, or (when that is
+// smaller) a UiHeader with this magic followed by the compressed text.
+constexpr char kTextMagic[4] = {'S', 'P', 'T', 'X'};
+constexpr uint64_t kMaxTextSize = 64ull << 20;
 constexpr wchar_t kSep = L'\x1F';
 
 // ---------------------------------------------------------------------------

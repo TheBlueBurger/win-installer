@@ -246,6 +246,26 @@ static bool GetRes(const wchar_t* name, const BYTE*& data, DWORD& size) {
     return data && size;
 }
 
+// CONFIG, LICENSE and INFO: raw text, or kTextMagic + compressed text (see common.h).
+static bool GetTextRes(const wchar_t* name, std::vector<BYTE>& out) {
+    const BYTE* d; DWORD n;
+    if (!GetRes(name, d, n)) return false;
+    if (n < sizeof(UiHeader) || memcmp(d, kTextMagic, 4) != 0) {
+        out.assign(d, d + n);
+        return true;
+    }
+    const UiHeader* h = (const UiHeader*)d;
+    if (!h->algorithm || !h->rawSize || h->rawSize > kMaxTextSize) return false;
+    DECOMPRESSOR_HANDLE dh = nullptr;
+    if (!CreateDecompressor(h->algorithm, nullptr, &dh)) return false;
+    out.resize((size_t)h->rawSize);
+    SIZE_T got = 0;
+    bool ok = Decompress(dh, d + sizeof(UiHeader), n - sizeof(UiHeader), out.data(), out.size(), &got) && got == out.size();
+    CloseDecompressor(dh);
+    if (!ok) out.clear();
+    return ok;
+}
+
 static bool IsProcessElevated() {
     HANDLE t;
     if (!OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &t)) return false;
@@ -2651,8 +2671,10 @@ static DWORD CALLBACK StreamIn(DWORD_PTR cookie, LPBYTE buf, LONG cb, LONG* got)
 }
 
 static HWND CreateRichText(HWND parent, int id, const wchar_t* res) {
-    const BYTE* data; DWORD size;
-    if (!GetRes(res, data, size)) return nullptr;
+    std::vector<BYTE> buf;
+    if (!GetTextRes(res, buf) || buf.empty()) return nullptr;
+    const BYTE* data = buf.data();
+    DWORD size = (DWORD)buf.size();
     HWND h = CreateWindowExW(WS_EX_CLIENTEDGE, MSFTEDIT_CLASS, L"",
                              WS_CHILD | WS_TABSTOP | WS_VSCROLL | ES_MULTILINE | ES_READONLY | ES_AUTOVSCROLL,
                              0, 0, 0, 0, parent, (HMENU)(INT_PTR)id, g.inst, nullptr);
@@ -3970,13 +3992,18 @@ int WINAPI wWinMain(HINSTANCE inst, HINSTANCE, PWSTR, int show) {
     g.exeDir = ParentDir(g.exePath);
 
     const BYTE* data; DWORD size;
+    std::vector<BYTE> config;
     if (!GetRes(kResConfig, data, size)) {
         MessageBoxW(nullptr, L"This is the setup runtime used by SetupBuilder.\n\n"
                              L"Build an installer with:  SetupBuilder.exe <project.setup>",
                     L"Setup", MB_OK | MB_ICONINFORMATION);
         return 1;
     }
-    cfg.Deserialize(DecodeText(data, size));
+    if (!GetTextRes(kResConfig, config) || config.empty()) {
+        MessageBoxW(nullptr, L"The setup files are damaged. Please download the setup again.", L"Setup", MB_OK | MB_ICONERROR);
+        return 1;
+    }
+    cfg.Deserialize(DecodeText(config.data(), (DWORD)config.size()));
     g.appName = cfg.Get(L"AppName", L"Application");
     g.appVersion = cfg.Get(L"AppVersion", L"1.0");
     g.elevated = IsProcessElevated();

@@ -296,8 +296,8 @@ END
 
 // ---------------------------------------------------------------------------
 VS_VERSION_INFO VERSIONINFO
- FILEVERSION 2,6,0,0
- PRODUCTVERSION 2,6,0,0
+ FILEVERSION 2,6,1,0
+ PRODUCTVERSION 2,6,1,0
  FILEFLAGSMASK VS_FFI_FILEFLAGSMASK
  FILEOS VOS_NT_WINDOWS32
  FILETYPE VFT_APP
@@ -307,9 +307,9 @@ BEGIN
         BLOCK "040904b0"
         BEGIN
             VALUE "FileDescription", "SetupBuilder"
-            VALUE "FileVersion", "2.6.0.0"
+            VALUE "FileVersion", "2.6.1.0"
             VALUE "ProductName", "SetupBuilder"
-            VALUE "ProductVersion", "2.6.0.0"
+            VALUE "ProductVersion", "2.6.1.0"
             VALUE "OriginalFilename", "SetupBuilder.exe"
         END
     END

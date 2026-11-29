@@ -44,6 +44,11 @@ saves about 100 KB per stub.
    - `CONFIG`: the setup configuration as UTF-16 lines, plus run entries and
      shortcuts.
    - The license and info texts.
+
+   `CONFIG`, `LICENSE` and `INFO` are compressed with whichever of MSZIP,
+   XPRESS Huffman and LZMS makes them smallest, behind a 16-byte header
+   (magic `SPTX`, algorithm, size; see `common.h`). A text that does not get
+   smaller is stored as it is, and the stub (`GetTextRes`) reads both forms.
    - The packed web UI folders.
    - The icon: a `.ico` file, or the Windows "software installer" stock icon
      by default.

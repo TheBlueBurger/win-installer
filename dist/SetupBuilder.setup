@@ -4,7 +4,7 @@
 [Setup]
 AppId=SetupBuilder
 AppName=SetupBuilder
-AppVersion=2.6.0
+AppVersion=2.6.1
 AppPublisher=TheBlueBurger
 AppCopyright=Copyright (c) 2026 TheBlueBurger
 AppURL=https://github.com/TheBlueBurger/win-installer
