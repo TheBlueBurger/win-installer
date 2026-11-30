@@ -3791,11 +3791,22 @@ static int UninstallDialog(const std::wstring& main, const std::wstring& content
 // nothing has been changed yet (allowCancel) - cancels. Returns false to cancel.
 // Silent runs go on, after asking the programs to close with /CLOSEAPPS.
 static bool CheckFilesInUse(const std::vector<std::wstring>& files, bool allowCancel) {
+    // Asking the Restart Manager about every file is slow: it checks each one
+    // against every process (about 30 s for 1,300 files). So first try to open
+    // each file exclusively for writing, as replacing or deleting it will: that
+    // takes milliseconds. Only files that fail are in use in a way that matters,
+    // and only for those the Restart Manager finds the programs. (A program
+    // that has a file open but lets others change it, such as a search
+    // indexer, does not block anything and is not reported.)
     std::vector<std::wstring> check;
     for (auto& f : files) {
         if (g_inPlaceUninstall && IEquals(f, g.exePath)) continue;
         if (!g_deferredExe.empty() && IEquals(f, g_deferredExe)) continue;  // stage 1, which waits for this one
-        if (Exists(f)) check.push_back(f);
+        HANDLE h = CreateFileW(f.c_str(), GENERIC_WRITE, 0, nullptr, OPEN_EXISTING, FILE_FLAG_OPEN_REPARSE_POINT, nullptr);
+        if (h != INVALID_HANDLE_VALUE) { CloseHandle(h); continue; }  // free
+        DWORD e = GetLastError();
+        if (e == ERROR_FILE_NOT_FOUND || e == ERROR_PATH_NOT_FOUND) continue;
+        check.push_back(f);  // in use, or not writable (read-only): let the Restart Manager look
     }
     if (check.empty()) return true;
     bool uninstalling = IsUninstaller();
