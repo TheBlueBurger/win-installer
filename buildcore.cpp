@@ -20,6 +20,7 @@
 
 #pragma comment(lib, "cabinet.lib")
 #pragma comment(lib, "bcrypt.lib")
+#pragma comment(lib, "advapi32.lib")
 #pragma comment(lib, "shell32.lib")
 #pragma comment(lib, "ole32.lib")
 
@@ -177,6 +178,160 @@ std::wstring InstallScope(const Project& p) {
     return s == L"user" || s == L"global" || s == L"preferuser" || s == L"preferglobal" ? s : L"";
 }
 
+// ---- Code signing -----------------------------------------------------------
+static const wchar_t kSettingsKey[] = L"Software\\SetupBuilder";
+
+std::wstring SavedSignTool(bool* enabled) {
+    DWORD size = 0, on = 0, onSize = sizeof(on);
+    std::wstring cmd;
+    if (RegGetValueW(HKEY_CURRENT_USER, kSettingsKey, L"SignTool", RRF_RT_REG_SZ, nullptr, nullptr, &size) == ERROR_SUCCESS && size) {
+        cmd.resize(size / sizeof(wchar_t) + 1);
+        if (RegGetValueW(HKEY_CURRENT_USER, kSettingsKey, L"SignTool", RRF_RT_REG_SZ, nullptr, cmd.data(), &size) == ERROR_SUCCESS)
+            cmd.resize(wcslen(cmd.c_str()));
+        else
+            cmd.clear();
+    }
+    if (RegGetValueW(HKEY_CURRENT_USER, kSettingsKey, L"SignEnabled", RRF_RT_REG_DWORD, nullptr, &on, &onSize) != ERROR_SUCCESS)
+        on = 0;
+    if (enabled) *enabled = on != 0;
+    return cmd;
+}
+
+void SaveSignTool(const std::wstring& command, bool enabled) {
+    HKEY k;
+    if (RegCreateKeyExW(HKEY_CURRENT_USER, kSettingsKey, 0, nullptr, 0, KEY_SET_VALUE, nullptr, &k, nullptr) != ERROR_SUCCESS)
+        Fail(L"Cannot save the setting in HKCU\\%s", kSettingsKey);
+    DWORD on = enabled ? 1 : 0;
+    RegSetValueExW(k, L"SignTool", 0, REG_SZ, (const BYTE*)command.c_str(), (DWORD)((command.size() + 1) * sizeof(wchar_t)));
+    RegSetValueExW(k, L"SignEnabled", 0, REG_DWORD, (const BYTE*)&on, sizeof(on));
+    RegCloseKey(k);
+}
+
+std::wstring ConfiguredSignTool() {
+    DWORD n = GetEnvironmentVariableW(L"SETUPBUILDER_SIGNTOOL", nullptr, 0);
+    if (n) {
+        std::wstring env(n, L'\0');
+        n = GetEnvironmentVariableW(L"SETUPBUILDER_SIGNTOOL", env.data(), n);
+        env.resize(n);
+        if (!Trim(env).empty()) return Trim(env);
+    }
+    bool on = false;
+    std::wstring cmd = Trim(SavedSignTool(&on));
+    return on ? cmd : L"";
+}
+
+// Runs the sign command for one file; its output goes to the build log.
+static void SignFile(const std::wstring& command, const std::wstring& file, const wchar_t* what, const BuildCallbacks& cb) {
+    auto log = [&](const std::wstring& s) { if (cb.log) cb.log(s); };
+    std::wstring cmd;
+    bool hasFile = false;
+    for (size_t i = 0; i < command.size(); ++i) {
+        if (command[i] == L'$' && i + 1 < command.size() && command[i + 1] == L'f') {
+            // The path must end up inside quotes, also when the command already has
+            // "$f" (or "...\$f"): outside them, & | < > in it would run commands.
+            // The path has no quote itself (checked below), so inside a quoted part
+            // it is inserted as it is, otherwise in its own quotes.
+            bool insideQuotes = std::count(cmd.begin(), cmd.end(), L'"') % 2 == 1;
+            cmd += insideQuotes ? file : L"\"" + file + L"\"";
+            hasFile = true;
+            ++i;
+        }
+        else if (command[i] == L'$' && i + 1 < command.size() && command[i + 1] == L'$') { cmd += L'$'; ++i; }
+        else cmd += command[i];
+    }
+    if (!hasFile) Fail(L"The sign command must contain $f where the file name goes, e.g.\nsigntool sign /a /fd sha256 /tr http://timestamp.digicert.com /td sha256 $f");
+    // The command runs through cmd, which expands %VAR% and !VAR! even inside
+    // quotes and treats " specially: a file path with these cannot be passed safely.
+    if (file.find_first_of(L"%!\"^") != std::wstring::npos)
+        Fail(L"\"%s\" cannot be signed: its path contains %%, !, ^ or \". Choose an output path without them.", file.c_str());
+    log(std::wstring(L"Signing ") + what);
+    SECURITY_ATTRIBUTES sa = {sizeof(sa), nullptr, TRUE};
+    HANDLE rd, wr;
+    if (!CreatePipe(&rd, &wr, &sa, 0)) Fail(L"Cannot run the sign command: %s", ErrText(GetLastError()).c_str());
+    SetHandleInformation(rd, HANDLE_FLAG_INHERIT, 0);
+    // A job, so that cancelling ends the command and everything it started.
+    HANDLE job = CreateJobObjectW(nullptr, nullptr);
+    JOBOBJECT_EXTENDED_LIMIT_INFORMATION li = {};
+    li.BasicLimitInformation.LimitFlags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
+    if (job) SetInformationJobObject(job, JobObjectExtendedLimitInformation, &li, sizeof(li));
+    wchar_t sys[MAX_PATH];
+    GetSystemDirectoryW(sys, MAX_PATH);
+    std::wstring line = L"\"" + std::wstring(sys) + L"\\cmd.exe\" /d /s /c \"" + cmd + L"\"";
+    // Only the pipe's write end is inherited, nothing else of this process.
+    SIZE_T attrSize = 0;
+    InitializeProcThreadAttributeList(nullptr, 1, 0, &attrSize);
+    std::vector<BYTE> attrBuf(attrSize);
+    auto attrs = (LPPROC_THREAD_ATTRIBUTE_LIST)attrBuf.data();
+    bool listOk = InitializeProcThreadAttributeList(attrs, 1, 0, &attrSize) &&
+                  UpdateProcThreadAttribute(attrs, 0, PROC_THREAD_ATTRIBUTE_HANDLE_LIST, &wr, sizeof(wr), nullptr, nullptr);
+    STARTUPINFOEXW si = {};
+    si.StartupInfo.cb = sizeof(si);
+    si.StartupInfo.dwFlags = STARTF_USESTDHANDLES | STARTF_USESHOWWINDOW;
+    si.StartupInfo.wShowWindow = SW_HIDE;
+    si.StartupInfo.hStdOutput = si.StartupInfo.hStdError = wr;
+    si.StartupInfo.hStdInput = nullptr;
+    si.lpAttributeList = listOk ? attrs : nullptr;
+    PROCESS_INFORMATION pi;
+    DWORD flags = CREATE_NO_WINDOW | CREATE_SUSPENDED | (listOk ? EXTENDED_STARTUPINFO_PRESENT : 0);
+    BOOL ok = CreateProcessW(nullptr, line.data(), nullptr, nullptr, TRUE, flags, nullptr, nullptr, &si.StartupInfo, &pi);
+    DWORD err = GetLastError();
+    if (listOk) DeleteProcThreadAttributeList(attrs);
+    CloseHandle(wr);
+    if (!ok) { CloseHandle(rd); if (job) CloseHandle(job); Fail(L"Cannot run the sign command: %s", ErrText(err).c_str()); }
+    if (job) AssignProcessToJobObject(job, pi.hProcess);
+    ResumeThread(pi.hThread);
+    // Read while the command runs; stop when it has exited, even if something it
+    // started still holds the pipe open. Cancel ends it.
+    std::string out;
+    char buf[4096];
+    bool cancelled = false;
+    auto drain = [&] {
+        DWORD avail = 0, got = 0;
+        while (PeekNamedPipe(rd, nullptr, 0, nullptr, &avail, nullptr) && avail &&
+               ReadFile(rd, buf, (DWORD)std::min<size_t>(sizeof(buf), avail), &got, nullptr) && got)
+            out.append(buf, got);
+    };
+    while (WaitForSingleObject(pi.hProcess, 100) == WAIT_TIMEOUT) {
+        drain();
+        if (cb.cancel && *cb.cancel) { cancelled = true; break; }
+    }
+    drain();
+    CloseHandle(rd);
+    DWORD code = 1;
+    if (!cancelled) GetExitCodeProcess(pi.hProcess, &code);
+    if (job) CloseHandle(job);  // ends anything still running from the command
+    else if (cancelled) TerminateProcess(pi.hProcess, 1);
+    CloseHandle(pi.hThread);
+    CloseHandle(pi.hProcess);
+    if (cancelled) Fail(L"Build cancelled.");
+    int wn = MultiByteToWideChar(CP_OEMCP, 0, out.data(), (int)out.size(), nullptr, 0);
+    std::wstring wout(wn, L'\0');
+    MultiByteToWideChar(CP_OEMCP, 0, out.data(), (int)out.size(), wout.data(), wn);
+    for (auto& l : Split(wout, L'\n'))
+        if (!Trim(l).empty()) log(L"   " + Trim(l));
+    if (code != 0) Fail(L"Signing %s failed (the sign command exited with code %lu).", what, code);
+}
+
+// Validates with a stand-in for every function; the installer evaluates them.
+std::wstring CheckError(const std::wstring& expr, const std::set<std::wstring>& components) {
+    std::wstring err;
+    int r = EvalCondition(expr, [&](const std::wstring& name, const std::vector<std::wstring>& args, std::wstring& e) {
+        HKEY root; std::wstring sub; REGSAM view;
+        if (name.compare(0, 3, L"reg") == 0 && args[0].find(L'{') == std::wstring::npos && !ParseRegPath(args[0], root, sub, view)) {
+            e = name + L": the key must start with HKLM\\, HKCU\\ or HKCR\\ (or HKLM32\\, HKCU32\\)";
+            return -1;
+        }
+        DWORD v[4];
+        if (name == L"regdwordatleast" && args[2].find_first_not_of(L"0123456789") != std::wstring::npos &&
+            !(args[2].size() > 2 && IStartsWith(args[2], L"0x"))) { e = L"regdwordatleast: the last argument must be a number"; return -1; }
+        if (name == L"minversion" && !ParseVersion(args[0], v)) { e = L"minversion: use a version like 10.0.22000"; return -1; }
+        if (name == L"fileversionatleast" && !ParseVersion(args[1], v)) { e = L"fileversionatleast: use a version like 14.40"; return -1; }
+        if (name == L"component" && !components.count(Lower(args[0]))) { e = L"component: unknown component \"" + args[0] + L"\""; return -1; }
+        return 0;
+    }, err);
+    return r < 0 ? err : L"";
+}
+
 std::wstring DefaultDirName(const Project& p) {
     std::wstring scope = InstallScope(p);
     const wchar_t* base = scope == L"global" ? L"{pf}\\" : scope == L"user" ? L"{userpf}\\" : L"{autopf}\\";
@@ -262,7 +417,8 @@ Project LoadProject(const std::wstring& path) {
             if (close == std::wstring::npos) Fail(L"Line %d: missing ']'", lineNo);
             section = Lower(Trim(line.substr(1, close - 1)));
             if (section != L"setup" && section != L"files" && section != L"run" && section != L"uninstallrun" &&
-                section != L"shortcuts" && section != L"registry" && section != L"associations" && section != L"components")
+                section != L"shortcuts" && section != L"registry" && section != L"associations" && section != L"components" &&
+                section != L"uninstalldelete")
                 Fail(L"Line %d: unknown section [%s]", lineNo, section.c_str());
             continue;
         }
@@ -310,6 +466,9 @@ Project LoadProject(const std::wstring& path) {
                          KV(kv, L"target"), KV(kv, L"parameters"), KV(kv, L"iconfilename"), KV(kv, L"check"),
                          KV(kv, L"components"), lineNo};
             p.assocs.push_back(a);
+        } else if (section == L"uninstalldelete") {
+            CheckKeys(kv, lineNo, {L"type", L"name", L"check", L"components"});
+            p.uninstallDelete.push_back({Lower(KV(kv, L"type")), KV(kv, L"name"), KV(kv, L"check"), KV(kv, L"components"), lineNo});
         } else if (section == L"shortcuts") {
             CheckKeys(kv, lineNo, {L"name", L"location", L"target", L"filename", L"parameters", L"workingdir",
                                    L"iconfilename", L"description", L"flags", L"check", L"components"});
@@ -390,6 +549,11 @@ std::wstring SerializeProject(const Project& p) {
             s += (a.ext.empty() ? L"Protocol: " + Quote(a.protocol) : L"Extension: " + Quote(a.ext)) + opt(L"ProgId", a.progId) +
                  opt(L"Description", a.desc) + L"; Target: " + Quote(a.target) + opt(L"Parameters", a.params) +
                  opt(L"IconFilename", a.icon) + comps(a.components) + opt(L"Check", a.check) + L"\r\n";
+    }
+    if (!p.uninstallDelete.empty()) {
+        s += L"\r\n[UninstallDelete]\r\n";
+        for (auto& d : p.uninstallDelete)
+            s += L"Type: " + d.type + L"; Name: " + Quote(d.name) + comps(d.components) + opt(L"Check", d.check) + L"\r\n";
     }
     return s;
 }
@@ -1453,6 +1617,8 @@ static std::string BuildManifest(bool admin) {
         "  <application xmlns=\"urn:schemas-microsoft-com:asm.v3\"><windowsSettings>"
         "<dpiAware xmlns=\"http://schemas.microsoft.com/SMI/2005/WindowsSettings\">true/pm</dpiAware>"
         "<dpiAwareness xmlns=\"http://schemas.microsoft.com/SMI/2016/WindowsSettings\">PerMonitorV2</dpiAwareness>"
+        // Paths over 260 characters work where Windows allows them (LongPathsEnabled).
+        "<longPathAware xmlns=\"http://schemas.microsoft.com/SMI/2016/WindowsSettings\">true</longPathAware>"
         "</windowsSettings></application>\r\n"
         "</assembly>\r\n";
 }
@@ -1562,6 +1728,10 @@ BuildResult Build(const Project& p, const std::wstring& outputOverride, const Bu
         for (auto& d : Split(addPath, L';'))
             if (Trim(d).empty()) Fail(L"%s: AddToPath has an empty folder (separate folders with ;)", at(L"AddToPath").c_str());
             else if (!IStartsWith(Trim(d), L"{")) Fail(L"%s: AddToPath folders must start with a constant such as {app}", at(L"AddToPath").c_str());
+            else if (InstallScope(p) != L"user" && !IStartsWith(Trim(d), L"{app}") && !IStartsWith(Trim(d), L"{pf}") &&
+                     !IStartsWith(Trim(d), L"{pf32}") && !IStartsWith(Trim(d), L"{autopf}"))
+                log(L"Warning: " + at(L"AddToPath") + L": " + Trim(d) + L" is not in the install folder or Program Files. An all-users "
+                    L"install adds a folder to the system PATH only if users cannot change it, so this one may be skipped");
         cfg.values[L"AddToPath"] = addPath;
     }
 
@@ -1677,26 +1847,8 @@ BuildResult Build(const Project& p, const std::wstring& outputOverride, const Bu
     // ---- Check: expressions ------------------------------------------------
     // Validated here with a stand-in for every function; the installer evaluates them.
     auto validateCheck = [&](const std::wstring& expr, const std::wstring& where) {
-        std::wstring err;
-        int r = EvalCondition(expr, [&](const std::wstring& name, const std::vector<std::wstring>& args, std::wstring& e) {
-            auto regPathOk = [&](const std::wstring& path) {
-                HKEY root; std::wstring sub; REGSAM view;
-                if (path.find(L'{') == std::wstring::npos && !ParseRegPath(path, root, sub, view)) {
-                    e = name + L": the key must start with HKLM\\, HKCU\\ or HKCR\\ (or HKLM32\\, HKCU32\\)";
-                    return false;
-                }
-                return true;
-            };
-            DWORD v[4];
-            if (name.compare(0, 3, L"reg") == 0 && !regPathOk(args[0])) return -1;
-            if (name == L"regdwordatleast" && args[2].find_first_not_of(L"0123456789") != std::wstring::npos &&
-                !(args[2].size() > 2 && IStartsWith(args[2], L"0x"))) { e = L"regdwordatleast: the last argument must be a number"; return -1; }
-            if (name == L"minversion" && !ParseVersion(args[0], v)) { e = L"minversion: use a version like 10.0.22000"; return -1; }
-            if (name == L"fileversionatleast" && !ParseVersion(args[1], v)) { e = L"fileversionatleast: use a version like 14.40"; return -1; }
-            if (name == L"component" && !compNames.count(Lower(args[0]))) { e = L"component: unknown component \"" + args[0] + L"\""; return -1; }
-            return 0;
-        }, err);
-        if (r < 0) Fail(L"%s: Check: %s", where.c_str(), err.c_str());
+        std::wstring err = CheckError(expr, compNames);
+        if (!err.empty()) Fail(L"%s: Check: %s", where.c_str(), err.c_str());
     };
 
     // ---- [Run] / [UninstallRun] / [Shortcuts] ------------------------------
@@ -1706,6 +1858,9 @@ BuildResult Build(const Project& p, const std::wstring& outputOverride, const Bu
         CheckFlags(r.flags, w, {L"postinstall", L"unchecked", L"nowait", L"hidewindow", L"skipifsilent",
                                 L"runascurrentuser", L"runasoriginaluser"});
         validateCheck(r.check, w);
+        if (scope != L"user" && (IStartsWith(Trim(r.file), L"{src}") || IStartsWith(Trim(r.workDir), L"{src}")))
+            log(L"Warning: " + w + L": an all-users setup does not run programs from {src} (the folder it was started from, "
+                L"often Downloads) unless users cannot change that folder. Put the program in [Files] with DestDir: {tmp}");
         RunEntry e = r;
         e.components = normComps(r.components, w);
         cfg.run.push_back(e);
@@ -1720,6 +1875,24 @@ BuildResult Build(const Project& p, const std::wstring& outputOverride, const Bu
         cfg.uninstallRun.push_back(e);
     }
 
+    for (auto d : p.uninstallDelete) {
+        std::wstring w = Where(d.line, L"[UninstallDelete]", d.name);
+        d.type = Lower(Trim(d.type));
+        d.name = Trim(d.name);
+        std::replace(d.name.begin(), d.name.end(), L'/', L'\\');
+        std::wstring err = UninstallDeleteError(d.type, d.name);
+        if (!err.empty()) Fail(L"%s: %s", w.c_str(), err.c_str());
+        validateCheck(d.check, w);
+        d.components = normComps(d.components, w);  // only if the component was installed
+        bool perUser = IStartsWith(d.name, L"{localappdata}\\") || IStartsWith(d.name, L"{appdata}\\") || IStartsWith(d.name, L"{userdocs}\\");
+        if (perUser && scope != L"user")
+            log(L"Warning: " + w + L": an all-users uninstall skips per-user folders ({localappdata}, {appdata}, {userdocs}); "
+                L"it runs as an administrator, whose profile is not the app user's. Use {autoappdata} or {commonappdata} for shared data");
+        cfg.uninstallDelete.push_back(d);
+    }
+    if (std::wstring un = Lower(p.Get(L"Uninstaller", L"yes")); !p.uninstallDelete.empty() && un != L"yes" && un != L"true" && un != L"1")
+        log(L"Note: [UninstallDelete] is ignored because Uninstaller=no");
+
     // ---- [Registry] ---------------------------------------------------------
     bool anyMachineWide = false;
     for (auto r : p.registry) {
@@ -1732,6 +1905,9 @@ BuildResult Build(const Project& p, const std::wstring& outputOverride, const Bu
         while (!r.subkey.empty() && r.subkey.front() == L'\\') r.subkey.erase(0, 1);
         while (!r.subkey.empty() && r.subkey.back() == L'\\') r.subkey.pop_back();
         if (Trim(r.subkey).empty()) Fail(L"%s: Subkey is required", w.c_str());
+        for (auto* hive : {L"HKEY_", L"HKCU\\", L"HKLM\\", L"HKCR\\", L"HKU\\", L"HKCC\\", L"HKA\\"})
+            if (IStartsWith(r.subkey, hive))
+                Fail(L"%s: Subkey must not start with a root key (%s); the root goes in Root:", w.c_str(), hive);
         if (r.type.empty()) r.type = r.name.empty() && r.data.empty() ? L"none" : L"string";
         if (r.type != L"string" && r.type != L"expandsz" && r.type != L"multisz" && r.type != L"dword" && r.type != L"qword" && r.type != L"none")
             Fail(L"%s: ValueType must be string, expandsz, multisz, dword, qword or none", w.c_str());
@@ -1759,7 +1935,11 @@ BuildResult Build(const Project& p, const std::wstring& outputOverride, const Bu
             if (a.ext[0] != L'.') a.ext = L"." + a.ext;
             if (a.ext.size() < 2 || a.ext.find_first_of(L"\\/:*?\"<>| ", 0) != std::wstring::npos)
                 Fail(L"%s: invalid Extension", w.c_str());
-            if (a.progId.empty()) a.progId = appId + a.ext;  // e.g. "MyApp.myext"
+            if (a.progId.empty()) {  // e.g. "MyApp.myext". AppId may have spaces ("My App"), which a ProgId
+                std::wstring id;     // cannot; only those are left out, so existing ProgIds stay the same.
+                for (wchar_t c : appId) if (!iswspace(c)) id += c;
+                a.progId = (id.empty() ? L"App" : id) + a.ext;
+            }
         } else {
             a.protocol = Lower(Trim(a.protocol));
             if (!iswalpha(a.protocol[0]) || a.protocol.find_first_not_of(L"abcdefghijklmnopqrstuvwxyz0123456789+-.") != std::wstring::npos)
@@ -1794,7 +1974,27 @@ BuildResult Build(const Project& p, const std::wstring& outputOverride, const Bu
     if (p.files.empty()) Fail(L"[Files] is empty; there is nothing to install");
     std::vector<FileItem> files = CollectFiles(p);
     ULONGLONG filesSize = 0;
-    for (auto& f : files) filesSize += f.size;
+    std::wstring unYes = Lower(p.Get(L"Uninstaller", L"yes"));
+    bool hasUninstaller = unYes == L"yes" || unYes == L"true" || unYes == L"1";
+    for (auto& f : files) {
+        filesSize += f.size;
+        // Setup refuses ":" (an alternate data stream) when installing; refuse it now.
+        std::wstring rest = f.dest.size() > 1 && f.dest[0] == L'{' ? f.dest.substr(f.dest.find(L'}') + 1) : f.dest;
+        if (rest.find(L':') != std::wstring::npos)
+            Fail(L"[Files]: \"%s\" cannot be installed: a file name cannot contain \":\" (%s)", DestDisplay(f.dest).c_str(), f.src.c_str());
+        if (hasUninstaller && (IEquals(f.dest, L"uninstall.exe") || IEquals(f.dest, L"uninstall.dat")))
+            Fail(L"[Files]: %s would replace setup's own uninstaller files. Rename it, or install it into a subfolder.",
+                 DestDisplay(f.dest).c_str());
+    }
+    // Windows limits paths to 260 characters unless long paths are turned on
+    // (LongPathsEnabled), and the install folder comes in front of these.
+    size_t longest = 0;
+    std::wstring longestDest;
+    for (auto& f : files)
+        if (f.dest.size() > longest) { longest = f.dest.size(); longestDest = f.dest; }
+    if (longest > 180)
+        log(L"Warning: " + DestDisplay(longestDest) + L" is " + std::to_wstring(longest) + L" characters long. With the install "
+            L"folder in front, it may exceed the 260-character path limit on PCs without long paths turned on");
     // Bytes of all files as installed. The payload is smaller when identical
     // files are packed once, so setup's disk-space estimate starts from this.
     cfg.values[L"FilesBytes"] = std::to_wstring(filesSize);
@@ -1823,9 +2023,33 @@ BuildResult Build(const Project& p, const std::wstring& outputOverride, const Bu
     std::wstring listBytes;  // "a b=123|c=456"
     for (auto& [k, v] : listSize) listBytes += (listBytes.empty() ? L"" : L"|") + k + L"=" + std::to_wstring(v);
     if (!listBytes.empty()) cfg.values[L"ComponentBytes"] = listBytes;
+    // A component without files is fine if it has shortcuts, registry entries,
+    // associations, empty files, or is tested with component(...) in a Check.
+    auto usedElsewhere = [&](const std::wstring& name) {
+        auto has = [&](const std::wstring& list) { for (auto& w : Words(list)) if (w == name) return true; return false; };
+        auto tested = [&](const std::wstring& check) {
+            std::wstring c = Lower(check);
+            c.erase(std::remove_if(c.begin(), c.end(), [](wchar_t ch) { return iswspace(ch) || ch == L'"'; }), c.end());
+            return c.find(L"component(" + name + L")") != std::wstring::npos;
+        };
+        for (auto& f : cfg.fileRules) if (has(f.components) || tested(f.check)) return true;
+        for (auto& r : cfg.run) if (tested(r.check)) return true;
+        for (auto& r : cfg.uninstallRun) if (tested(r.check)) return true;
+        for (auto& s : cfg.shortcuts) if (tested(s.check)) return true;
+        for (auto& r : cfg.registry) if (tested(r.check)) return true;
+        for (auto& a : cfg.assocs) if (tested(a.check)) return true;
+        for (auto& d : cfg.uninstallDelete) if (tested(d.check)) return true;
+        for (auto& r : cfg.run) if (has(r.components)) return true;
+        for (auto& r : cfg.uninstallRun) if (has(r.components)) return true;
+        for (auto& d : cfg.uninstallDelete) if (has(d.components)) return true;
+        for (auto& s : cfg.shortcuts) if (has(s.components)) return true;
+        for (auto& r : cfg.registry) if (has(r.components)) return true;
+        for (auto& a : cfg.assocs) if (has(a.components)) return true;
+        return false;
+    };
     for (auto& c : cfg.components)
-        if (!compSize[c.name] && !HasFlag(c.flags, L"fixed"))
-            log(L"Note: component \"" + c.name + L"\" has no files");
+        if (!compSize[c.name] && !HasFlag(c.flags, L"fixed") && !usedElsewhere(c.name))
+            log(L"Note: component \"" + c.name + L"\" is not used by any entry");
 
     // Identical files: packed once, and with HardLinks=yes installed as links.
     size_t dupCount = 0;
@@ -1980,7 +2204,7 @@ BuildResult Build(const Project& p, const std::wstring& outputOverride, const Bu
     // icon, manifest and version info, but no payload or wizard texts.
     if (cfg.GetBool(L"Uninstaller", true)) {
         log(L"Creating uninstaller");
-        TempFile un{output + L".uninst.tmp"};
+        TempFile un{output + L".uninst-tmp.exe"};  // .exe: some sign tools go by the extension
         WriteStub(un.path, !uninstallUi.empty(), true);
         if (uninstallUi.empty()) log(L"Uninstaller runtime: classic UI only (no WebView2)");
         Config unCfg = cfg;
@@ -2002,13 +2226,16 @@ BuildResult Build(const Project& p, const std::wstring& outputOverride, const Bu
         unStrings[4].second = L"uninstall.exe";
         unRes.push_back({RT_VERSION, L"#1", BuildVersionInfo(appVersion, unStrings)});
         WriteResources(un.path, unRes);
+        // Signed before it is embedded: a signature added to the finished
+        // installer cannot reach the uninstall.exe inside it.
+        if (!cb.signTool.empty()) SignFile(cb.signTool, un.path, L"uninstall.exe", cb);
         std::vector<BYTE> bytes;
         if (!ReadAll(un.path, bytes)) Fail(L"Cannot read \"%s\"", un.path.c_str());
         res.push_back({RT_RCDATA, kResUninstaller, bytes});
     }
 
     // ---- Installer executable + appended payload ---------------------------
-    TempFile tmp{output + L".tmp"};
+    TempFile tmp{output + L".tmp.exe"};
     WriteStub(tmp.path, installerWeb, false);
     if (!installerWeb) log(L"Installer runtime: classic UI only (no WebView2)");
     WriteResources(tmp.path, res);
@@ -2046,6 +2273,10 @@ BuildResult Build(const Project& p, const std::wstring& outputOverride, const Bu
         payloadSize = sink.Written();
         sliceFiles = sink.Files();
         out.Close();
+        if (!cb.signTool.empty()) {
+            if (cb.cancel && *cb.cancel) Fail(L"Build cancelled.");
+            SignFile(cb.signTool, tmp.path, L"the installer", cb);
+        }
         if (!MoveFileExW(tmp.path.c_str(), output.c_str(), MOVEFILE_REPLACE_EXISTING))
             Fail(L"Cannot write \"%s\" (is it running?): %s", output.c_str(), ErrText(GetLastError()).c_str());
         tmp.path.clear();

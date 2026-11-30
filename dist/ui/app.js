@@ -58,17 +58,22 @@ const state = {
   accepted: false,
   tasks: new Set(info.tasks.filter((t) => t.checked).map((t) => t.id)),
   run: new Set(info.postInstall.filter((r) => r.checked).map((r) => r.id)),
+  // Components (here only the .setup file association) are offered as tasks.
+  // `checked` is the remembered choice on an update.
+  components: new Set(info.components.filter((c) => c.checked || c.fixed).map((c) => c.name)),
   installing: false,
   noReturn: false,
   result: null,
 };
+
+const optionalComponents = info.components.filter((c) => !c.fixed);
 
 const steps = [
   { id: 'welcome', title: 'Welcome' },
   info.license && { id: 'license', title: 'License agreement' },
   info.info && { id: 'info', title: 'Information' },
   info.allowChangeDir && { id: 'dir', title: 'Install location' },
-  info.tasks.length > 0 && { id: 'tasks', title: 'Additional tasks' },
+  (info.tasks.length > 0 || optionalComponents.length > 0) && { id: 'tasks', title: 'Additional tasks' },
   { id: 'ready', title: 'Ready to install' },
   { id: 'install', title: 'Installing' },
   { id: 'finish', title: 'Finish' },
@@ -121,12 +126,15 @@ const pages = {
   tasks: () => [
     h2('Additional tasks'),
     p('Select the additional tasks you would like Setup to perform.', 'muted'),
+    ...optionalComponents.map((c) => checkbox(c.text, state.components.has(c.name),
+      (v) => { v ? state.components.add(c.name) : state.components.delete(c.name); })),
     ...info.tasks.map((t) => checkbox(t.text, state.tasks.has(t.id), (v) => { v ? state.tasks.add(t.id) : state.tasks.delete(t.id); })),
   ],
 
   ready: () => {
     const items = [['Install location', state.dir]];
-    const chosen = info.tasks.filter((t) => state.tasks.has(t.id)).map((t) => t.text);
+    const chosen = [...optionalComponents.filter((c) => state.components.has(c.name)).map((c) => c.text),
+                    ...info.tasks.filter((t) => state.tasks.has(t.id)).map((t) => t.text)];
     if (chosen.length) items.push(['Additional tasks', chosen.join('\n')]);
     items.push(['Disk space required', info.requiredText]);
     return [
@@ -234,7 +242,7 @@ async function closeRunningApp() {
 async function startInstall() {
   $('next').disabled = true;
   if (!(await closeRunningApp())) { $('next').disabled = false; return; }
-  const res = await S.install({ dir: state.dir, tasks: [...state.tasks] });
+  const res = await S.install({ dir: state.dir, tasks: [...state.tasks], components: [...state.components] });
   if (!res.ok) {
     await confirmBox('Cannot install', res.error);
     $('next').disabled = false;

@@ -30,6 +30,8 @@ BEGIN
         MENUITEM "&Build Installer\tF9",    ID_BUILD_BUILD
         MENUITEM "&Test Installer\tF5",     ID_BUILD_TEST
         MENUITEM "Open &Output Folder",     ID_BUILD_FOLDER
+        MENUITEM SEPARATOR
+        MENUITEM "Code &Signing...",        ID_BUILD_SIGNING
     END
     POPUP "&Help"
     BEGIN
@@ -47,22 +49,22 @@ BEGIN
 END
 
 // ---------------------------------------------------------------------------
-IDD_MAIN DIALOGEX 0, 0, 470, 342
+IDD_MAIN DIALOGEX 0, 0, 470, 362
 STYLE DS_SETFONT | DS_CENTER | WS_POPUP | WS_CAPTION | WS_SYSMENU | WS_MINIMIZEBOX
 EXSTYLE WS_EX_APPWINDOW
 CAPTION "SetupBuilder"
 MENU IDR_MENU
 FONT 9, "Segoe UI", 400, 0, 0x1
 BEGIN
-    CONTROL         "", IDC_TAB, "SysTabControl32", WS_TABSTOP, 7, 7, 456, 222
-    LTEXT           "Build output:", -1, 7, 235, 100, 9
-    EDITTEXT        IDC_LOG, 7, 246, 456, 68, ES_MULTILINE | ES_READONLY | ES_AUTOVSCROLL | WS_VSCROLL
-    CONTROL         "", IDC_PROGRESS, "msctls_progress32", PBS_SMOOTH, 7, 323, 285, 11
-    PUSHBUTTON      "&Test Installer", IDC_TEST, 299, 320, 80, 16, WS_DISABLED
-    PUSHBUTTON      "&Build", IDC_BUILD, 383, 320, 80, 16
+    CONTROL         "", IDC_TAB, "SysTabControl32", WS_TABSTOP, 7, 7, 456, 252
+    LTEXT           "Build output:", -1, 7, 265, 100, 9
+    EDITTEXT        IDC_LOG, 7, 276, 456, 58, ES_MULTILINE | ES_READONLY | ES_AUTOVSCROLL | WS_VSCROLL
+    CONTROL         "", IDC_PROGRESS, "msctls_progress32", PBS_SMOOTH, 7, 343, 285, 11
+    PUSHBUTTON      "&Test Installer", IDC_TEST, 299, 340, 80, 16, WS_DISABLED
+    PUSHBUTTON      "&Build", IDC_BUILD, 383, 340, 80, 16
 END
 
-IDD_PAGE_APP DIALOGEX 0, 0, 446, 200
+IDD_PAGE_APP DIALOGEX 0, 0, 446, 230
 STYLE DS_SETFONT | DS_CONTROL | WS_CHILD
 FONT 9, "Segoe UI", 400, 0, 0x1
 BEGIN
@@ -85,62 +87,105 @@ BEGIN
     EDITTEXT        IDC_OUTPUT, 105, 162, 270, 13, ES_AUTOHSCROLL
     PUSHBUTTON      "B&rowse...", IDC_OUTPUT_BROWSE, 380, 161, 55, 15
     LTEXT           "Relative paths are relative to the project file.", -1, 105, 178, 330, 9
+    LTEXT           "Minim&um Windows:", -1, 10, 197, 92, 9
+    COMBOBOX        IDC_MINVERSION, 105, 195, 210, 90, CBS_DROPDOWN | CBS_AUTOHSCROLL | WS_VSCROLL | WS_TABSTOP
+    LTEXT           "Add to PA&TH:", -1, 10, 216, 92, 9
+    EDITTEXT        IDC_ADDTOPATH, 105, 214, 330, 13, ES_AUTOHSCROLL
 END
 
-IDD_PAGE_FILES DIALOGEX 0, 0, 446, 200
+IDD_PAGE_FILES DIALOGEX 0, 0, 446, 230
 STYLE DS_SETFONT | DS_CONTROL | WS_CHILD
 FONT 9, "Segoe UI", 400, 0, 0x1
 BEGIN
-    CONTROL         "", IDC_LIST, "SysListView32", LVS_REPORT | LVS_SHOWSELALWAYS | LVS_SINGLESEL | WS_BORDER | WS_TABSTOP, 10, 10, 360, 168
+    CONTROL         "", IDC_LIST, "SysListView32", LVS_REPORT | LVS_SHOWSELALWAYS | LVS_SINGLESEL | WS_BORDER | WS_TABSTOP, 10, 10, 360, 198
     PUSHBUTTON      "Add &Files...", IDC_ADD, 378, 10, 60, 15
     PUSHBUTTON      "Add F&older...", IDC_ADD_FOLDER, 378, 29, 60, 15
     PUSHBUTTON      "&Edit...", IDC_EDIT, 378, 52, 60, 15
     PUSHBUTTON      "&Remove", IDC_REMOVE, 378, 71, 60, 15
     PUSHBUTTON      "Move &Up", IDC_UP, 378, 94, 60, 15
     PUSHBUTTON      "Move &Down", IDC_DOWN, 378, 113, 60, 15
-    LTEXT           "Tip: drag files or folders from Explorer onto this list.", -1, 10, 183, 360, 9
+    LTEXT           "Tip: drag files or folders from Explorer onto this list. Later entries override earlier ones.", -1, 10, 213, 425, 9
 END
 
-IDD_PAGE_SHORTCUTS DIALOGEX 0, 0, 446, 200
+IDD_PAGE_SHORTCUTS DIALOGEX 0, 0, 446, 230
 STYLE DS_SETFONT | DS_CONTROL | WS_CHILD
 FONT 9, "Segoe UI", 400, 0, 0x1
 BEGIN
-    CONTROL         "", IDC_LIST, "SysListView32", LVS_REPORT | LVS_SHOWSELALWAYS | LVS_SINGLESEL | WS_BORDER | WS_TABSTOP, 10, 10, 360, 168
+    CONTROL         "", IDC_LIST, "SysListView32", LVS_REPORT | LVS_SHOWSELALWAYS | LVS_SINGLESEL | WS_BORDER | WS_TABSTOP, 10, 10, 360, 198
     PUSHBUTTON      "&Add...", IDC_ADD, 378, 10, 60, 15
     PUSHBUTTON      "&Edit...", IDC_EDIT, 378, 29, 60, 15
     PUSHBUTTON      "&Remove", IDC_REMOVE, 378, 48, 60, 15
     PUSHBUTTON      "Move &Up", IDC_UP, 378, 71, 60, 15
     PUSHBUTTON      "Move &Down", IDC_DOWN, 378, 90, 60, 15
-    LTEXT           "Shortcuts are .lnk files on the desktop, in the Start Menu or in the Startup folder.", -1, 10, 183, 360, 9
+    LTEXT           "Shortcuts are .lnk files on the desktop, in the Start Menu or in the Startup folder.", -1, 10, 213, 425, 9
 END
 
-IDD_PAGE_COMPONENTS DIALOGEX 0, 0, 446, 200
+IDD_PAGE_COMPONENTS DIALOGEX 0, 0, 446, 230
 STYLE DS_SETFONT | DS_CONTROL | WS_CHILD
 FONT 9, "Segoe UI", 400, 0, 0x1
 BEGIN
-    CONTROL         "", IDC_LIST, "SysListView32", LVS_REPORT | LVS_SHOWSELALWAYS | LVS_SINGLESEL | WS_BORDER | WS_TABSTOP, 10, 10, 360, 160
+    CONTROL         "", IDC_LIST, "SysListView32", LVS_REPORT | LVS_SHOWSELALWAYS | LVS_SINGLESEL | WS_BORDER | WS_TABSTOP, 10, 10, 360, 190
     PUSHBUTTON      "&Add...", IDC_ADD, 378, 10, 60, 15
     PUSHBUTTON      "&Edit...", IDC_EDIT, 378, 29, 60, 15
     PUSHBUTTON      "&Remove", IDC_REMOVE, 378, 48, 60, 15
     PUSHBUTTON      "Move &Up", IDC_UP, 378, 71, 60, 15
     PUSHBUTTON      "Move &Down", IDC_DOWN, 378, 90, 60, 15
-    LTEXT           "Parts the user can choose, such as language packs or extra features. Tick a component in a file's, shortcut's or program's settings to make it part of that component. Updates remember the user's choice.", -1, 10, 174, 425, 18
+    LTEXT           "Parts the user can choose, such as language packs or extra features. Tick a component in the settings of a file, shortcut, program, registry entry or file type to make it part of that component. Updates remember the user's choice.", -1, 10, 204, 425, 18
 END
 
-IDD_PAGE_RUN DIALOGEX 0, 0, 446, 200
+IDD_PAGE_RUN DIALOGEX 0, 0, 446, 230
 STYLE DS_SETFONT | DS_CONTROL | WS_CHILD
 FONT 9, "Segoe UI", 400, 0, 0x1
 BEGIN
-    CONTROL         "", IDC_LIST, "SysListView32", LVS_REPORT | LVS_SHOWSELALWAYS | LVS_SINGLESEL | WS_BORDER | WS_TABSTOP, 10, 10, 360, 168
+    CONTROL         "", IDC_LIST, "SysListView32", LVS_REPORT | LVS_SHOWSELALWAYS | LVS_SINGLESEL | WS_BORDER | WS_TABSTOP, 10, 10, 360, 198
     PUSHBUTTON      "&Add...", IDC_ADD, 378, 10, 60, 15
     PUSHBUTTON      "&Edit...", IDC_EDIT, 378, 29, 60, 15
     PUSHBUTTON      "&Remove", IDC_REMOVE, 378, 48, 60, 15
     PUSHBUTTON      "Move &Up", IDC_UP, 378, 71, 60, 15
     PUSHBUTTON      "Move &Down", IDC_DOWN, 378, 90, 60, 15
-    LTEXT           "Programs can run during installation, from a checkbox on the Finish page, or before uninstalling.", -1, 10, 183, 360, 9
+    LTEXT           "Programs can run during installation, from a checkbox on the Finish page, or before uninstalling.", -1, 10, 213, 425, 9
 END
 
-IDD_PAGE_OPTIONS DIALOGEX 0, 0, 446, 200
+IDD_PAGE_REGISTRY DIALOGEX 0, 0, 446, 230
+STYLE DS_SETFONT | DS_CONTROL | WS_CHILD
+FONT 9, "Segoe UI", 400, 0, 0x1
+BEGIN
+    CONTROL         "", IDC_LIST, "SysListView32", LVS_REPORT | LVS_SHOWSELALWAYS | LVS_SINGLESEL | WS_BORDER | WS_TABSTOP, 10, 10, 360, 190
+    PUSHBUTTON      "&Add...", IDC_ADD, 378, 10, 60, 15
+    PUSHBUTTON      "&Edit...", IDC_EDIT, 378, 29, 60, 15
+    PUSHBUTTON      "&Remove", IDC_REMOVE, 378, 48, 60, 15
+    PUSHBUTTON      "Move &Up", IDC_UP, 378, 71, 60, 15
+    PUSHBUTTON      "Move &Down", IDC_DOWN, 378, 90, 60, 15
+    LTEXT           "Registry keys and values written after the files are installed. Without an uninstall option they stay after uninstalling. HKA is HKLM for all-users installs and HKCU otherwise.", -1, 10, 204, 425, 18
+END
+
+IDD_PAGE_ASSOCS DIALOGEX 0, 0, 446, 230
+STYLE DS_SETFONT | DS_CONTROL | WS_CHILD
+FONT 9, "Segoe UI", 400, 0, 0x1
+BEGIN
+    CONTROL         "", IDC_LIST, "SysListView32", LVS_REPORT | LVS_SHOWSELALWAYS | LVS_SINGLESEL | WS_BORDER | WS_TABSTOP, 10, 10, 360, 190
+    PUSHBUTTON      "&Add...", IDC_ADD, 378, 10, 60, 15
+    PUSHBUTTON      "&Edit...", IDC_EDIT, 378, 29, 60, 15
+    PUSHBUTTON      "&Remove", IDC_REMOVE, 378, 48, 60, 15
+    PUSHBUTTON      "Move &Up", IDC_UP, 378, 71, 60, 15
+    PUSHBUTTON      "Move &Down", IDC_DOWN, 378, 90, 60, 15
+    LTEXT           "File types and link protocols (myapp://...) that open with your app. The app becomes the default only for file types that have no default yet; it is always listed in ""Open with"". Removed on uninstall.", -1, 10, 204, 425, 18
+END
+
+IDD_PAGE_CLEANUP DIALOGEX 0, 0, 446, 230
+STYLE DS_SETFONT | DS_CONTROL | WS_CHILD
+FONT 9, "Segoe UI", 400, 0, 0x1
+BEGIN
+    CONTROL         "", IDC_LIST, "SysListView32", LVS_REPORT | LVS_SHOWSELALWAYS | LVS_SINGLESEL | WS_BORDER | WS_TABSTOP, 10, 10, 360, 190
+    PUSHBUTTON      "&Add...", IDC_ADD, 378, 10, 60, 15
+    PUSHBUTTON      "&Edit...", IDC_EDIT, 378, 29, 60, 15
+    PUSHBUTTON      "&Remove", IDC_REMOVE, 378, 48, 60, 15
+    PUSHBUTTON      "Move &Up", IDC_UP, 378, 71, 60, 15
+    PUSHBUTTON      "Move &Down", IDC_DOWN, 378, 90, 60, 15
+    LTEXT           "Files and folders the app creates itself, such as logs and caches, that the uninstaller should remove too. Files setup installed are always removed; list only what it did not install.", -1, 10, 204, 425, 18
+END
+
+IDD_PAGE_OPTIONS DIALOGEX 0, 0, 446, 230
 STYLE DS_SETFONT | DS_CONTROL | WS_CHILD
 FONT 9, "Segoe UI", 400, 0, 0x1
 BEGIN
@@ -168,15 +213,16 @@ BEGIN
     LTEXT           "Split data into &files of:", -1, 10, 117, 98, 9
     EDITTEXT        IDC_SLICESIZE, 110, 115, 50, 13, ES_NUMBER | ES_AUTOHSCROLL
     LTEXT           "MB   (empty = single .exe; split automatically above 4 GB)", -1, 165, 117, 275, 9
-    CONTROL         "Create an &uninstaller (uninstall.exe in the install folder)", IDC_UNINSTALLER, "Button", BS_AUTOCHECKBOX | WS_TABSTOP, 110, 136, 320, 10
-    CONTROL         "Show in Windows Settings > &Apps (writes the standard Uninstall registry key)", IDC_REGKEY, "Button", BS_AUTOCHECKBOX | WS_TABSTOP, 122, 150, 318, 10
-    LTEXT           "App I&D:", -1, 122, 166, 40, 9
-    EDITTEXT        IDC_APPID, 165, 164, 150, 13, ES_AUTOHSCROLL
-    LTEXT           "registry key name; keep it the same across versions", -1, 320, 166, 125, 18
-    CONTROL         "Let the user choose the install fol&der", IDC_ALLOWDIR, "Button", BS_AUTOCHECKBOX | WS_TABSTOP, 110, 184, 320, 10
+    CONTROL         "Install identical files as hard lin&ks, so they take disk space only once", IDC_HARDLINKS, "Button", BS_AUTOCHECKBOX | WS_TABSTOP, 110, 134, 320, 10
+    CONTROL         "Create an &uninstaller (uninstall.exe in the install folder)", IDC_UNINSTALLER, "Button", BS_AUTOCHECKBOX | WS_TABSTOP, 110, 152, 320, 10
+    CONTROL         "Show in Windows Settings > &Apps (writes the standard Uninstall registry key)", IDC_REGKEY, "Button", BS_AUTOCHECKBOX | WS_TABSTOP, 122, 166, 318, 10
+    LTEXT           "App I&D:", -1, 122, 182, 40, 9
+    EDITTEXT        IDC_APPID, 165, 180, 150, 13, ES_AUTOHSCROLL
+    LTEXT           "registry key name; keep it the same across versions", -1, 320, 182, 125, 18
+    CONTROL         "Let the user choose the install fol&der", IDC_ALLOWDIR, "Button", BS_AUTOCHECKBOX | WS_TABSTOP, 110, 202, 320, 10
 END
 
-IDD_PAGE_WEBUI DIALOGEX 0, 0, 446, 200
+IDD_PAGE_WEBUI DIALOGEX 0, 0, 446, 230
 STYLE DS_SETFONT | DS_CONTROL | WS_CHILD
 FONT 9, "Segoe UI", 400, 0, 0x1
 BEGIN
@@ -207,7 +253,8 @@ BEGIN
 END
 
 // ---------------------------------------------------------------------------
-IDD_EDIT_FILE DIALOGEX 0, 0, 330, 168
+// Entry editors. Every one ends with Components and a Condition (Check:).
+IDD_EDIT_FILE DIALOGEX 0, 0, 330, 228
 STYLE DS_SETFONT | DS_MODALFRAME | DS_CENTER | WS_POPUP | WS_CAPTION | WS_SYSMENU
 CAPTION "Files"
 FONT 9, "Segoe UI", 400, 0, 0x1
@@ -219,12 +266,18 @@ BEGIN
     LTEXT           "Wildcards allowed, e.g. bin\\*.dll", -1, 185, 30, 135, 9
     LTEXT           "&Destination:", -1, 10, 52, 62, 9
     EDITTEXT        IDC_E_DEST, 75, 50, 245, 13, ES_AUTOHSCROLL
-    CONTROL         "Include &subfolders", IDC_E_RECURSE, "Button", BS_AUTOCHECKBOX | WS_TABSTOP, 75, 68, 150, 10
-    LTEXT           "Co&mponents:", -1, 10, 86, 62, 9
-    CONTROL         "", IDC_E_COMPONENTS, "SysListView32", LVS_LIST | LVS_NOCOLUMNHEADER | WS_BORDER | WS_TABSTOP, 75, 84, 245, 42
-    LTEXT           "", IDC_E_COMPNOTE, 75, 129, 245, 9
-    DEFPUSHBUTTON   "OK", IDOK, 214, 146, 50, 14
-    PUSHBUTTON      "Cancel", IDCANCEL, 270, 146, 50, 14
+    CONTROL         "Include &subfolders", IDC_E_RECURSE, "Button", BS_AUTOCHECKBOX | WS_TABSTOP, 75, 68, 240, 10
+    CONTROL         "Don't &replace an existing file (for settings the user may have changed)", IDC_E_KEEPEXISTING, "Button", BS_AUTOCHECKBOX | WS_TABSTOP, 75, 82, 245, 10
+    CONTROL         "&Keep it when uninstalling", IDC_E_NEVERUNINST, "Button", BS_AUTOCHECKBOX | WS_TABSTOP, 75, 96, 245, 10
+    LTEXT           "Co&mponents:", -1, 10, 114, 62, 9
+    CONTROL         "", IDC_E_COMPONENTS, "SysListView32", LVS_LIST | LVS_NOCOLUMNHEADER | WS_BORDER | WS_TABSTOP, 75, 112, 245, 42
+    LTEXT           "", IDC_E_COMPNOTE, 75, 157, 245, 9
+    LTEXT           "Conditio&n:", -1, 10, 174, 62, 9
+    EDITTEXT        IDC_E_CHECK, 75, 172, 190, 13, ES_AUTOHSCROLL
+    PUSHBUTTON      "&Insert...", IDC_E_CHECK_INSERT, 270, 171, 50, 15
+    LTEXT           "Install the file only when this is true. Empty: always.", -1, 75, 188, 245, 9
+    DEFPUSHBUTTON   "OK", IDOK, 214, 206, 50, 14
+    PUSHBUTTON      "Cancel", IDCANCEL, 270, 206, 50, 14
 END
 
 IDD_EDIT_COMPONENT DIALOGEX 0, 0, 330, 100
@@ -243,7 +296,7 @@ BEGIN
     PUSHBUTTON      "Cancel", IDCANCEL, 270, 78, 50, 14
 END
 
-IDD_EDIT_SHORTCUT DIALOGEX 0, 0, 330, 222
+IDD_EDIT_SHORTCUT DIALOGEX 0, 0, 330, 290
 STYLE DS_SETFONT | DS_MODALFRAME | DS_CENTER | WS_POPUP | WS_CAPTION | WS_SYSMENU
 CAPTION "Shortcut"
 FONT 9, "Segoe UI", 400, 0, 0x1
@@ -256,18 +309,26 @@ BEGIN
     COMBOBOX        IDC_E_TARGET, 75, 48, 245, 120, CBS_DROPDOWN | CBS_AUTOHSCROLL | WS_VSCROLL | WS_TABSTOP
     LTEXT           "&Parameters:", -1, 10, 69, 62, 9
     EDITTEXT        IDC_E_PARAMS, 75, 67, 245, 13, ES_AUTOHSCROLL
-    LTEXT           "Checkbox te&xt:", -1, 10, 88, 62, 9
-    EDITTEXT        IDC_E_DESC, 75, 86, 245, 13, ES_AUTOHSCROLL
-    CONTROL         "Let the user choose whether to create it (&optional)", IDC_E_OPTIONAL, "Button", BS_AUTOCHECKBOX | WS_TABSTOP, 75, 106, 240, 10
-    CONTROL         "&Unchecked by default", IDC_E_UNCHECKED, "Button", BS_AUTOCHECKBOX | WS_TABSTOP, 87, 120, 228, 10
-    LTEXT           "Co&mponents:", -1, 10, 140, 62, 9
-    CONTROL         "", IDC_E_COMPONENTS, "SysListView32", LVS_LIST | LVS_NOCOLUMNHEADER | WS_BORDER | WS_TABSTOP, 75, 138, 245, 42
-    LTEXT           "", IDC_E_COMPNOTE, 75, 183, 245, 9
-    DEFPUSHBUTTON   "OK", IDOK, 214, 200, 50, 14
-    PUSHBUTTON      "Cancel", IDCANCEL, 270, 200, 50, 14
+    LTEXT           "Wor&king folder:", -1, 10, 88, 62, 9
+    EDITTEXT        IDC_E_WORKDIR, 75, 86, 245, 13, ES_AUTOHSCROLL
+    LTEXT           "&Icon:", -1, 10, 107, 62, 9
+    COMBOBOX        IDC_E_ICON, 75, 105, 245, 120, CBS_DROPDOWN | CBS_AUTOHSCROLL | WS_VSCROLL | WS_TABSTOP
+    LTEXT           "Checkbox te&xt:", -1, 10, 126, 62, 9
+    EDITTEXT        IDC_E_DESC, 75, 124, 245, 13, ES_AUTOHSCROLL
+    CONTROL         "Let the user choose whether to create it (&optional)", IDC_E_OPTIONAL, "Button", BS_AUTOCHECKBOX | WS_TABSTOP, 75, 143, 240, 10
+    CONTROL         "&Unchecked by default", IDC_E_UNCHECKED, "Button", BS_AUTOCHECKBOX | WS_TABSTOP, 87, 157, 228, 10
+    LTEXT           "Co&mponents:", -1, 10, 176, 62, 9
+    CONTROL         "", IDC_E_COMPONENTS, "SysListView32", LVS_LIST | LVS_NOCOLUMNHEADER | WS_BORDER | WS_TABSTOP, 75, 174, 245, 42
+    LTEXT           "", IDC_E_COMPNOTE, 75, 219, 245, 9
+    LTEXT           "Con&dition:", -1, 10, 236, 62, 9
+    EDITTEXT        IDC_E_CHECK, 75, 234, 190, 13, ES_AUTOHSCROLL
+    PUSHBUTTON      "Ins&ert...", IDC_E_CHECK_INSERT, 270, 233, 50, 15
+    LTEXT           "Create the shortcut only when this is true. Empty: always.", -1, 75, 250, 245, 9
+    DEFPUSHBUTTON   "OK", IDOK, 214, 268, 50, 14
+    PUSHBUTTON      "Cancel", IDCANCEL, 270, 268, 50, 14
 END
 
-IDD_EDIT_RUN DIALOGEX 0, 0, 330, 256
+IDD_EDIT_RUN DIALOGEX 0, 0, 330, 310
 STYLE DS_SETFONT | DS_MODALFRAME | DS_CENTER | WS_POPUP | WS_CAPTION | WS_SYSMENU
 CAPTION "Run Program"
 FONT 9, "Segoe UI", 400, 0, 0x1
@@ -283,21 +344,122 @@ BEGIN
     LTEXT           "Status te&xt:", IDC_E_DESC_LABEL, 10, 88, 62, 9
     EDITTEXT        IDC_E_DESC, 75, 86, 245, 13, ES_AUTOHSCROLL
     CONTROL         "Wait until it &finishes", IDC_E_WAIT, "Button", BS_AUTOCHECKBOX | WS_TABSTOP, 75, 106, 240, 10
-    CONTROL         "&Hide its window", IDC_E_HIDDEN, "Button", BS_AUTOCHECKBOX | WS_TABSTOP, 75, 120, 240, 10
-    CONTROL         "Checkbox is &checked by default", IDC_E_CHECKED, "Button", BS_AUTOCHECKBOX | WS_TABSTOP, 75, 134, 240, 10
-    CONTROL         "&Skip during silent installs", IDC_E_SKIPSILENT, "Button", BS_AUTOCHECKBOX | WS_TABSTOP, 75, 148, 240, 10
-    CONTROL         "Keep &administrator rights (admin installs only)", IDC_E_ASADMIN, "Button", BS_AUTOCHECKBOX | WS_TABSTOP, 75, 162, 240, 10
-    LTEXT           "Co&mponents:", -1, 10, 180, 62, 9
-    CONTROL         "", IDC_E_COMPONENTS, "SysListView32", LVS_LIST | LVS_NOCOLUMNHEADER | WS_BORDER | WS_TABSTOP, 75, 178, 245, 42
-    LTEXT           "", IDC_E_COMPNOTE, 75, 223, 245, 9
-    DEFPUSHBUTTON   "OK", IDOK, 214, 236, 50, 14
-    PUSHBUTTON      "Cancel", IDCANCEL, 270, 236, 50, 14
+    CONTROL         "Start it as the &original user, without administrator rights", IDC_E_ASORIGINAL, "Button", BS_AUTOCHECKBOX | WS_TABSTOP, 87, 120, 233, 10
+    CONTROL         "&Hide its window", IDC_E_HIDDEN, "Button", BS_AUTOCHECKBOX | WS_TABSTOP, 75, 134, 240, 10
+    CONTROL         "Checkbox is &checked by default", IDC_E_CHECKED, "Button", BS_AUTOCHECKBOX | WS_TABSTOP, 75, 148, 240, 10
+    CONTROL         "&Skip during silent installs", IDC_E_SKIPSILENT, "Button", BS_AUTOCHECKBOX | WS_TABSTOP, 75, 162, 240, 10
+    CONTROL         "Keep administrator rights (admin installs only)", IDC_E_ASADMIN, "Button", BS_AUTOCHECKBOX | WS_TABSTOP, 75, 176, 240, 10
+    LTEXT           "Co&mponents:", -1, 10, 194, 62, 9
+    CONTROL         "", IDC_E_COMPONENTS, "SysListView32", LVS_LIST | LVS_NOCOLUMNHEADER | WS_BORDER | WS_TABSTOP, 75, 192, 245, 42
+    LTEXT           "", IDC_E_COMPNOTE, 75, 237, 245, 9
+    LTEXT           "Con&dition:", -1, 10, 254, 62, 9
+    EDITTEXT        IDC_E_CHECK, 75, 252, 190, 13, ES_AUTOHSCROLL
+    PUSHBUTTON      "&Insert...", IDC_E_CHECK_INSERT, 270, 251, 50, 15
+    LTEXT           "Run it only when this is true. Empty: always.", -1, 75, 268, 245, 9
+    DEFPUSHBUTTON   "OK", IDOK, 214, 288, 50, 14
+    PUSHBUTTON      "Cancel", IDCANCEL, 270, 288, 50, 14
+END
+
+IDD_EDIT_REGISTRY DIALOGEX 0, 0, 330, 282
+STYLE DS_SETFONT | DS_MODALFRAME | DS_CENTER | WS_POPUP | WS_CAPTION | WS_SYSMENU
+CAPTION "Registry Entry"
+FONT 9, "Segoe UI", 400, 0, 0x1
+BEGIN
+    LTEXT           "&Root:", -1, 10, 12, 62, 9
+    COMBOBOX        IDC_E_ROOT, 75, 10, 245, 60, CBS_DROPDOWNLIST | WS_TABSTOP
+    LTEXT           "&Key:", -1, 10, 31, 62, 9
+    EDITTEXT        IDC_E_SUBKEY, 75, 29, 245, 13, ES_AUTOHSCROLL
+    LTEXT           "&Type:", -1, 10, 50, 62, 9
+    COMBOBOX        IDC_E_VALTYPE, 75, 48, 245, 90, CBS_DROPDOWNLIST | WS_TABSTOP
+    LTEXT           "Value &name:", -1, 10, 69, 62, 9
+    EDITTEXT        IDC_E_VALNAME, 75, 67, 245, 13, ES_AUTOHSCROLL
+    LTEXT           "Value &data:", IDC_E_DATA_LABEL, 10, 88, 62, 9
+    EDITTEXT        IDC_E_VALDATA, 75, 86, 245, 13, ES_AUTOHSCROLL
+    CONTROL         "Don't replace an existing &value", IDC_E_NOREPLACE, "Button", BS_AUTOCHECKBOX | WS_TABSTOP, 75, 105, 245, 10
+    CONTROL         "Delete the value when &uninstalling", IDC_E_DELVALUE, "Button", BS_AUTOCHECKBOX | WS_TABSTOP, 75, 119, 245, 10
+    CONTROL         "Delete the key when uninstalling if it is &empty", IDC_E_DELKEYEMPTY, "Button", BS_AUTOCHECKBOX | WS_TABSTOP, 75, 133, 245, 10
+    CONTROL         "Delete the &whole key when uninstalling", IDC_E_DELKEY, "Button", BS_AUTOCHECKBOX | WS_TABSTOP, 75, 147, 245, 10
+    LTEXT           "Co&mponents:", -1, 10, 166, 62, 9
+    CONTROL         "", IDC_E_COMPONENTS, "SysListView32", LVS_LIST | LVS_NOCOLUMNHEADER | WS_BORDER | WS_TABSTOP, 75, 164, 245, 42
+    LTEXT           "", IDC_E_COMPNOTE, 75, 209, 245, 9
+    LTEXT           "Conditi&on:", -1, 10, 226, 62, 9
+    EDITTEXT        IDC_E_CHECK, 75, 224, 190, 13, ES_AUTOHSCROLL
+    PUSHBUTTON      "&Insert...", IDC_E_CHECK_INSERT, 270, 223, 50, 15
+    LTEXT           "Write it only when this is true. Empty: always.", -1, 75, 240, 245, 9
+    DEFPUSHBUTTON   "OK", IDOK, 214, 260, 50, 14
+    PUSHBUTTON      "Cancel", IDCANCEL, 270, 260, 50, 14
+END
+
+IDD_EDIT_ASSOC DIALOGEX 0, 0, 330, 260
+STYLE DS_SETFONT | DS_MODALFRAME | DS_CENTER | WS_POPUP | WS_CAPTION | WS_SYSMENU
+CAPTION "File Type or Protocol"
+FONT 9, "Segoe UI", 400, 0, 0x1
+BEGIN
+    LTEXT           "&Type:", -1, 10, 12, 62, 9
+    COMBOBOX        IDC_E_KIND, 75, 10, 245, 60, CBS_DROPDOWNLIST | WS_TABSTOP
+    LTEXT           "E&xtension:", IDC_E_KEY_LABEL, 10, 31, 62, 9
+    EDITTEXT        IDC_E_KEY, 75, 29, 245, 13, ES_AUTOHSCROLL
+    LTEXT           "&Description:", -1, 10, 50, 62, 9
+    EDITTEXT        IDC_E_DESC, 75, 48, 245, 13, ES_AUTOHSCROLL
+    LTEXT           "T&arget:", -1, 10, 69, 62, 9
+    COMBOBOX        IDC_E_TARGET, 75, 67, 245, 120, CBS_DROPDOWN | CBS_AUTOHSCROLL | WS_VSCROLL | WS_TABSTOP
+    LTEXT           "&Parameters:", -1, 10, 88, 62, 9
+    EDITTEXT        IDC_E_PARAMS, 75, 86, 245, 13, ES_AUTOHSCROLL
+    LTEXT           "&Icon:", -1, 10, 107, 62, 9
+    EDITTEXT        IDC_E_ICON, 75, 105, 245, 13, ES_AUTOHSCROLL
+    LTEXT           "Pro&gId:", -1, 10, 126, 62, 9
+    EDITTEXT        IDC_E_PROGID, 75, 124, 245, 13, ES_AUTOHSCROLL
+    LTEXT           "Co&mponents:", -1, 10, 145, 62, 9
+    CONTROL         "", IDC_E_COMPONENTS, "SysListView32", LVS_LIST | LVS_NOCOLUMNHEADER | WS_BORDER | WS_TABSTOP, 75, 143, 245, 42
+    LTEXT           "", IDC_E_COMPNOTE, 75, 188, 245, 9
+    LTEXT           "C&ondition:", -1, 10, 205, 62, 9
+    EDITTEXT        IDC_E_CHECK, 75, 203, 190, 13, ES_AUTOHSCROLL
+    PUSHBUTTON      "Ins&ert...", IDC_E_CHECK_INSERT, 270, 202, 50, 15
+    LTEXT           "Register it only when this is true. Empty: always.", -1, 75, 219, 245, 9
+    DEFPUSHBUTTON   "OK", IDOK, 214, 238, 50, 14
+    PUSHBUTTON      "Cancel", IDCANCEL, 270, 238, 50, 14
+END
+
+IDD_EDIT_CLEANUP DIALOGEX 0, 0, 330, 190
+STYLE DS_SETFONT | DS_MODALFRAME | DS_CENTER | WS_POPUP | WS_CAPTION | WS_SYSMENU
+CAPTION "Remove When Uninstalling"
+FONT 9, "Segoe UI", 400, 0, 0x1
+BEGIN
+    LTEXT           "&Remove:", -1, 10, 12, 62, 9
+    COMBOBOX        IDC_E_DELTYPE, 75, 10, 245, 60, CBS_DROPDOWNLIST | WS_TABSTOP
+    LTEXT           "&Path:", -1, 10, 31, 62, 9
+    EDITTEXT        IDC_E_DELNAME, 75, 29, 245, 13, ES_AUTOHSCROLL
+    LTEXT           "Starts with {app}, {localappdata}, {appdata}, {commonappdata}, {autoappdata} or {userdocs}, then a folder of the app without wildcards, e.g. {localappdata}\\MyApp\\logs or {app}\\logs\\*.log.", -1, 75, 46, 245, 27
+    LTEXT           "Co&mponents:", -1, 10, 78, 62, 9
+    CONTROL         "", IDC_E_COMPONENTS, "SysListView32", LVS_LIST | LVS_NOCOLUMNHEADER | WS_BORDER | WS_TABSTOP, 75, 76, 245, 42
+    LTEXT           "", IDC_E_COMPNOTE, 75, 121, 245, 9
+    LTEXT           "Con&dition:", -1, 10, 138, 62, 9
+    EDITTEXT        IDC_E_CHECK, 75, 136, 190, 13, ES_AUTOHSCROLL
+    PUSHBUTTON      "&Insert...", IDC_E_CHECK_INSERT, 270, 135, 50, 15
+    LTEXT           "Remove it only when this is true. Empty: always.", -1, 75, 152, 245, 9
+    DEFPUSHBUTTON   "OK", IDOK, 214, 168, 50, 14
+    PUSHBUTTON      "Cancel", IDCANCEL, 270, 168, 50, 14
+END
+
+IDD_SIGNING DIALOGEX 0, 0, 360, 170
+STYLE DS_SETFONT | DS_MODALFRAME | DS_CENTER | WS_POPUP | WS_CAPTION | WS_SYSMENU
+CAPTION "Code Signing"
+FONT 9, "Segoe UI", 400, 0, 0x1
+BEGIN
+    CONTROL         "&Sign uninstall.exe and the installer when building", IDC_SIGN_ENABLE, "Button", BS_AUTOCHECKBOX | WS_TABSTOP, 10, 10, 340, 10
+    LTEXT           "Sign &command ($f is replaced with the file to sign):", -1, 10, 28, 340, 9
+    EDITTEXT        IDC_SIGN_CMD, 10, 39, 340, 26, ES_MULTILINE | ES_AUTOVSCROLL | WS_VSCROLL
+    LTEXT           "For example, with a certificate in your certificate store:\nsigntool sign /a /fd sha256 /tr http://timestamp.digicert.com /td sha256 $f", -1, 10, 71, 340, 18
+    LTEXT           "The uninstaller is signed before it is put into the installer, which a signature added afterwards cannot do. This is your setting, not the project's: it applies to every project you build here and with SetupBuilderCmd.", -1, 10, 95, 340, 27
+    LTEXT           "", IDC_SIGN_NOTE, 10, 130, 340, 18
+    DEFPUSHBUTTON   "OK", IDOK, 244, 150, 50, 14
+    PUSHBUTTON      "Cancel", IDCANCEL, 300, 150, 50, 14
 END
 
 // ---------------------------------------------------------------------------
 VS_VERSION_INFO VERSIONINFO
- FILEVERSION 2,6,1,0
- PRODUCTVERSION 2,6,1,0
+ FILEVERSION 2,7,0,0
+ PRODUCTVERSION 2,7,0,0
  FILEFLAGSMASK VS_FFI_FILEFLAGSMASK
  FILEOS VOS_NT_WINDOWS32
  FILETYPE VFT_APP
@@ -307,9 +469,9 @@ BEGIN
         BLOCK "040904b0"
         BEGIN
             VALUE "FileDescription", "SetupBuilder"
-            VALUE "FileVersion", "2.6.1.0"
+            VALUE "FileVersion", "2.7.0.0"
+            VALUE "ProductVersion", "2.7.0.0"
             VALUE "ProductName", "SetupBuilder"
-            VALUE "ProductVersion", "2.6.1.0"
             VALUE "OriginalFilename", "SetupBuilder.exe"
         END
     END

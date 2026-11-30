@@ -29,7 +29,9 @@ using sp::ShortcutEntry;
 using Microsoft::WRL::ComPtr;
 
 enum { WM_APP_LOG = WM_APP + 1, WM_APP_PROGRESS, WM_APP_DONE, WM_APP_RELAYOUT };
-enum { PAGE_APP, PAGE_FILES, PAGE_SHORTCUTS, PAGE_RUN, PAGE_COMPONENTS, PAGE_OPTIONS, PAGE_WEBUI, PAGE_COUNT };
+enum { WM_APP_SETMINVER = WM_APP + 10 };
+enum { PAGE_APP, PAGE_FILES, PAGE_SHORTCUTS, PAGE_RUN, PAGE_COMPONENTS, PAGE_REGISTRY, PAGE_ASSOCS, PAGE_CLEANUP, PAGE_OPTIONS,
+       PAGE_WEBUI, PAGE_COUNT };
 
 struct DoneMsg {
     bool ok = false;
@@ -57,6 +59,12 @@ static const wchar_t* const kCompLabels[] = {L"LZMS (Windows built-in)", L"LZMA2
 static const wchar_t* const kLocValues[] = {L"startmenu", L"desktop", L"startup"};
 static const wchar_t* const kLocLabels[] = {L"Start Menu", L"Desktop", L"Startup folder"};
 static const COLORREF kDefaultWizardColor = RGB(0, 90, 180);
+
+static bool IsProjectFile(const std::wstring& path);
+static bool ConfirmDiscard();
+static void OpenProject(const std::wstring& path);
+static void AddRecent(const std::wstring& path);
+static void RefreshAllLists();
 
 // ===========================================================================
 // Small helpers
@@ -210,6 +218,23 @@ static void SetRows(HWND page, const std::vector<std::vector<std::wstring>>& row
     UpdateListButtons(page);
 }
 
+// Turns one flag on or off, keeping the others.
+static void SetFlag(std::wstring& flags, const wchar_t* flag, bool on) {
+    std::wstring out;
+    for (auto& w : sp::Words(flags))
+        if (!IEquals(w, flag)) out += (out.empty() ? L"" : L" ") + w;
+    if (on) out += (out.empty() ? L"" : L" ") + std::wstring(flag);
+    flags = out;
+}
+
+// The "Only when" column: components and condition of an entry.
+static std::wstring OnlyWhen(const std::wstring& components, const std::wstring& check) {
+    std::wstring s;
+    if (!sp::Trim(components).empty()) s = L"with " + sp::Trim(components);
+    if (!sp::Trim(check).empty()) s += (s.empty() ? L"if " : L"; if ") + sp::Trim(check);
+    return s;
+}
+
 template <class T>
 static bool MoveItem(std::vector<T>& v, int i, int delta) {
     int j = i + delta;
@@ -238,7 +263,12 @@ static void FillFileCombo(HWND combo, const std::wstring& current, bool withSyst
 static const struct { int id; const wchar_t* key; } kAppFields[] = {
     {IDC_APPNAME, L"AppName"}, {IDC_APPVERSION, L"AppVersion"}, {IDC_PUBLISHER, L"AppPublisher"},
     {IDC_COPYRIGHT, L"AppCopyright"}, {IDC_APPURL, L"AppURL"}, {IDC_DEFAULTDIR, L"DefaultDirName"},
-    {IDC_OUTPUT, L"OutputFile"}};
+    {IDC_OUTPUT, L"OutputFile"}, {IDC_ADDTOPATH, L"AddToPath"}};
+
+// Suggestions for MinVersion; only the number before the first space is stored.
+static const wchar_t* const kMinVersions[] = {
+    L"10.0.17763   Windows 10 1809", L"10.0.19041   Windows 10 2004", L"10.0.19045   Windows 10 22H2",
+    L"10.0.22000   Windows 11", L"10.0.22621   Windows 11 22H2", L"10.0.26100   Windows 11 24H2"};
 
 static void UpdateCueBanners() {
     HWND p = g.pages[PAGE_APP];
@@ -271,6 +301,7 @@ static void FillAppPage() {
     for (int i = 0; i < (int)ARRAYSIZE(kScopes); ++i)
         if (scope == kScopes[i].value) sel = i;
     SendDlgItemMessageW(p, IDC_PRIVILEGES, CB_SETCURSEL, sel, 0);
+    SetDlgItemTextW(p, IDC_MINVERSION, Raw(L"MinVersion").c_str());
     UpdateCueBanners();
 }
 
@@ -279,10 +310,30 @@ static INT_PTR CALLBACK AppPageProc(HWND h, UINT msg, WPARAM wp, LPARAM) {
     case WM_INITDIALOG:
         EnableThemeDialogTexture(h, ETDT_ENABLETAB);
         for (auto& s : kScopes) SendDlgItemMessageW(h, IDC_PRIVILEGES, CB_ADDSTRING, 0, (LPARAM)s.text);
+        for (auto* v : kMinVersions) SendDlgItemMessageW(h, IDC_MINVERSION, CB_ADDSTRING, 0, (LPARAM)v);
+        SendDlgItemMessageW(h, IDC_MINVERSION, CB_SETCUEBANNER, 0, (LPARAM)L"(any) Windows 10 or later");
+        SendDlgItemMessageW(h, IDC_ADDTOPATH, EM_SETCUEBANNER, TRUE, (LPARAM)L"e.g. {app}\\bin  (several: separate with ;)");
+        return TRUE;
+    case WM_APP_SETMINVER:  // after CBN_SELCHANGE: show just the version number
+        SetDlgItemTextW(h, IDC_MINVERSION, Raw(L"MinVersion").c_str());
         return TRUE;
     case WM_COMMAND: {
         int id = LOWORD(wp);
-        if (HIWORD(wp) == EN_CHANGE) {
+        if (id == IDC_MINVERSION && (HIWORD(wp) == CBN_EDITCHANGE || HIWORD(wp) == CBN_SELCHANGE)) {
+            std::wstring v;
+            if (HIWORD(wp) == CBN_SELCHANGE) {
+                int sel = (int)SendDlgItemMessageW(h, id, CB_GETCURSEL, 0, 0);
+                if (sel >= 0 && sel < (int)ARRAYSIZE(kMinVersions)) v = kMinVersions[sel];
+                PostMessageW(h, WM_APP_SETMINVER, 0, 0);
+            } else {
+                v = GetItemText(h, id);
+            }
+            v = sp::Trim(v);
+            v = v.substr(0, v.find(L' '));
+            if (v.empty()) g.proj.setup.erase(L"minversion");
+            else g.proj.Set(L"MinVersion", v);
+            MarkDirty();
+        } else if (HIWORD(wp) == EN_CHANGE) {
             for (auto& f : kAppFields)
                 if (f.id == id) {
                     g.proj.Set(f.key, GetItemText(h, id));
@@ -373,6 +424,8 @@ static void FillOptionsPage() {
     Check(p, IDC_UNINSTALLER, yes(L"Uninstaller"));
     Check(p, IDC_REGKEY, yes(L"CreateUninstallRegKey"));
     Check(p, IDC_ALLOWDIR, yes(L"AllowChangeDir"));
+    std::wstring hl = sp::Lower(g.proj.Get(L"HardLinks", L"no"));
+    Check(p, IDC_HARDLINKS, hl == L"yes" || hl == L"true" || hl == L"1");
     SetDlgItemTextW(p, IDC_APPID, Raw(L"AppId").c_str());
     UpdateRegKeyControls();
     UpdateSwatch();
@@ -446,6 +499,11 @@ static INT_PTR CALLBACK OptionsPageProc(HWND h, UINT msg, WPARAM wp, LPARAM lp) 
                        IsChecked(h, id) ? L"yes" : L"no");
             MarkDirty();
             UpdateRegKeyControls();
+            break;
+        case IDC_HARDLINKS:
+            if (IsChecked(h, id)) g.proj.Set(L"HardLinks", L"yes");
+            else g.proj.setup.erase(L"hardlinks");
+            MarkDirty();
             break;
         }
         return TRUE;
@@ -577,6 +635,88 @@ static std::wstring ReadComponentChecks(HWND dlg) {
     return out;
 }
 
+// ===========================================================================
+// Conditions (Check:): the Condition field and its Insert menu in every editor
+// ===========================================================================
+static const struct { const wchar_t* label; const wchar_t* text; } kCondTemplates[] = {
+    {L"Windows 11 or later", L"minversion(10.0.22000)"},
+    {L"Windows version at least...", L"minversion(10.0.19041)"},
+    {nullptr, nullptr},
+    {L"File exists", L"fileexists({app}\\MyApp.exe)"},
+    {L"Folder exists", L"direxists({commonappdata}\\MyApp)"},
+    {L"File version at least", L"fileversionatleast({sys}\\vcruntime140.dll, 14.40)"},
+    {nullptr, nullptr},
+    {L"Registry key exists", L"regkeyexists(HKLM\\SOFTWARE\\Vendor\\Product)"},
+    {L"Registry value exists", L"regvalueexists(HKCU\\Software\\Vendor\\Product, Setting)"},
+    {L"Registry DWORD at least", L"regdwordatleast(HKLM\\SOFTWARE\\Vendor\\Product, Version, 1)"},
+    {nullptr, nullptr},
+    {L"Installing for all users", L"allusers"},
+    {L"Installing for the current user only", L"currentuser"},
+    {L"Setup runs as administrator", L"isadmin"},
+    {L"Silent install (/S)", L"silent"},
+    {nullptr, nullptr},
+    {L"Visual C++ 2015-2022 runtime (x64) is missing",
+     L"not regdwordatleast(HKLM\\SOFTWARE\\Microsoft\\VisualStudio\\14.0\\VC\\Runtimes\\x64, Installed, 1)"},
+};
+enum { COND_COMPONENT = ID_COND_FIRST + 100, COND_NOT = ID_COND_FIRST + 99 };
+
+static void InitCheckRow(HWND dlg, const std::wstring& check) {
+    SetDlgItemTextW(dlg, IDC_E_CHECK, check.c_str());
+    SendDlgItemMessageW(dlg, IDC_E_CHECK, EM_SETCUEBANNER, TRUE, (LPARAM)L"(always)  e.g. minversion(10.0.22000) and not silent");
+}
+
+// Shows the Insert menu under the button and adds the choice to the condition
+// ("and" when there is one already). The inserted part is selected for editing.
+static void InsertCondition(HWND dlg) {
+    HMENU m = CreatePopupMenu(), comps = CreatePopupMenu();
+    for (size_t i = 0; i < ARRAYSIZE(kCondTemplates); ++i) {
+        if (!kCondTemplates[i].label) AppendMenuW(m, MF_SEPARATOR, 0, nullptr);
+        else AppendMenuW(m, MF_STRING, ID_COND_FIRST + i, kCondTemplates[i].label);
+    }
+    for (size_t i = 0; i < g.proj.components.size(); ++i) {
+        const auto& c = g.proj.components[i];
+        AppendMenuW(comps, MF_STRING, COND_COMPONENT + i, (c.desc.empty() ? c.name : c.desc).c_str());
+    }
+    AppendMenuW(m, MF_SEPARATOR, 0, nullptr);
+    AppendMenuW(m, MF_POPUP | (g.proj.components.empty() ? MF_GRAYED : 0), (UINT_PTR)comps, L"Component is selected");
+    std::wstring cur = sp::Trim(GetItemText(dlg, IDC_E_CHECK));
+    AppendMenuW(m, MF_STRING | (cur.empty() ? MF_GRAYED : 0), COND_NOT, L"Turn the whole condition around (not ...)");
+    RECT r;
+    GetWindowRect(GetDlgItem(dlg, IDC_E_CHECK_INSERT), &r);
+    UINT cmd = TrackPopupMenu(m, TPM_RETURNCMD | TPM_RIGHTALIGN | TPM_TOPALIGN, r.right, r.bottom, 0, dlg, nullptr);
+    DestroyMenu(m);  // also destroys the submenu
+    if (!cmd) return;
+    HWND edit = GetDlgItem(dlg, IDC_E_CHECK);
+    if (cmd == COND_NOT) {
+        std::wstring s = L"not (" + cur + L")";
+        SetWindowTextW(edit, s.c_str());
+        SetFocus(edit);
+        SendMessageW(edit, EM_SETSEL, 0, -1);
+        return;
+    }
+    std::wstring add = cmd >= COND_COMPONENT ? L"component(" + g.proj.components[cmd - COND_COMPONENT].name + L")"
+                                             : kCondTemplates[cmd - ID_COND_FIRST].text;
+    std::wstring s = cur.empty() ? add : cur + L" and " + add;
+    SetWindowTextW(edit, s.c_str());
+    SetFocus(edit);
+    SendMessageW(edit, EM_SETSEL, s.size() - add.size(), s.size());
+}
+
+// Reads and validates the condition; reports a problem and returns false.
+static bool ReadCheckRow(HWND dlg, std::wstring& out) {
+    out = sp::Trim(GetItemText(dlg, IDC_E_CHECK));
+    if (out.empty()) return true;
+    std::set<std::wstring> names;
+    for (auto& c : g.proj.components) names.insert(sp::Lower(sp::Trim(c.name)));
+    std::wstring err = CheckError(out, names);
+    if (err.empty()) return true;
+    Error(dlg, L"The condition is not valid:\n\n" + err +
+                   L"\n\nUse Insert... for the available functions, combined with and, or, not and parentheses. "
+                   L"docs\\project-file.md (Conditions) describes them.");
+    SetFocus(GetDlgItem(dlg, IDC_E_CHECK));
+    return false;
+}
+
 // Calls fn on every Components list in the project.
 template <class Fn>
 static void ForEachComponentList(Fn fn) {
@@ -586,6 +726,51 @@ static void ForEachComponentList(Fn fn) {
     for (auto& r : g.proj.uninstallRun) fn(r.components);
     for (auto& r : g.proj.registry) fn(r.components);
     for (auto& a : g.proj.assocs) fn(a.components);
+    for (auto& d : g.proj.uninstallDelete) fn(d.components);
+}
+
+// Calls fn on every Check: expression in the project.
+template <class Fn>
+static void ForEachCheck(Fn fn) {
+    for (auto& f : g.proj.files) fn(f.check);
+    for (auto& s : g.proj.shortcuts) fn(s.check);
+    for (auto& r : g.proj.run) fn(r.check);
+    for (auto& r : g.proj.uninstallRun) fn(r.check);
+    for (auto& r : g.proj.registry) fn(r.check);
+    for (auto& a : g.proj.assocs) fn(a.check);
+    for (auto& d : g.proj.uninstallDelete) fn(d.check);
+}
+
+// Rewrites component(from) in a condition as component(to); returns how many it found.
+static int RenameInCheck(std::wstring& check, const std::wstring& from, const std::wstring* to) {
+    int n = 0;
+    std::wstring lower = sp::Lower(check);
+    for (size_t pos = 0; (pos = lower.find(L"component", pos)) != std::wstring::npos;) {
+        size_t open = pos + 9;
+        while (open < lower.size() && iswspace(lower[open])) ++open;
+        bool word = pos == 0 || !(iswalnum(lower[pos - 1]) || lower[pos - 1] == L'_');
+        size_t close = open < lower.size() && lower[open] == L'(' ? lower.find(L')', open) : std::wstring::npos;
+        if (!word || close == std::wstring::npos) { pos = open; continue; }
+        std::wstring arg = check.substr(open + 1, close - open - 1);
+        std::wstring bare = sp::Trim(arg);
+        if (bare.size() >= 2 && bare.front() == L'"' && bare.back() == L'"') bare = sp::Trim(bare.substr(1, bare.size() - 2));
+        if (IEquals(bare, from)) {
+            ++n;
+            if (to) {
+                check.replace(open + 1, close - open - 1, *to);
+                lower = sp::Lower(check);
+                close = open + 1 + to->size();
+            }
+        }
+        pos = close + 1;
+    }
+    return n;
+}
+
+static int ComponentCheckUses(const std::wstring& name) {
+    int n = 0;
+    ForEachCheck([&](std::wstring& c) { n += RenameInCheck(c, name, nullptr); });
+    return n;
 }
 
 static int ComponentUses(const std::wstring& name) {
@@ -620,7 +805,7 @@ static void RefreshComponents(int select = -1) {
     std::vector<std::vector<std::wstring>> rows;
     const wchar_t* shortMode[] = {L"Selected", L"Not selected", L"Required"};
     for (auto& c : g.proj.components) {
-        int uses = ComponentUses(c.name);
+        int uses = ComponentUses(c.name) + ComponentCheckUses(c.name);
         rows.push_back({c.desc, c.name, shortMode[CompMode(c.flags)], uses ? std::to_wstring(uses) : L"-"});
     }
     SetRows(g.pages[PAGE_COMPONENTS], rows, select);
@@ -690,19 +875,29 @@ static void EditComponent(int i, bool isNew) {
         g.proj.components.push_back(c.e);
         i = (int)g.proj.components.size() - 1;
     } else {
-        if (!IEquals(g.proj.components[i].name, c.e.name)) ReplaceComponentRefs(g.proj.components[i].name, c.e.name);
+        std::wstring old = g.proj.components[i].name;
+        if (!IEquals(old, c.e.name)) {
+            ReplaceComponentRefs(old, c.e.name);
+            ForEachCheck([&](std::wstring& check) { RenameInCheck(check, old, &c.e.name); });
+        }
         g.proj.components[i] = c.e;
     }
     MarkDirty();
+    RefreshAllLists();
     RefreshComponents(i);
 }
 
 static void RemoveComponent(int i) {
     if (i < 0) return;
     std::wstring name = g.proj.components[i].name;
+    if (int checks = ComponentCheckUses(name)) {
+        Error(g.main, std::to_wstring(checks) + L" condition" + (checks == 1 ? L" uses" : L"s use") + L" component(" + name +
+                          L"). Change " + (checks == 1 ? L"it" : L"them") + L" first, then remove the component.");
+        return;
+    }
     int uses = ComponentUses(name);
     if (uses) {
-        std::wstring q = std::to_wstring(uses) + L" file, shortcut or program entr" + (uses == 1 ? L"y uses" : L"ies use") + L" \"" +
+        std::wstring q = std::to_wstring(uses) + L" entr" + (uses == 1 ? L"y uses" : L"ies use") + L" \"" +
                          g.proj.components[i].desc + L"\".\n\nRemove the component? Those entries are then no longer tied to it "
                          L"(an entry with no other component is always included).";
         if (MessageBoxW(g.main, q.c_str(), L"SetupBuilder", MB_YESNO | MB_ICONWARNING) != IDYES) return;
@@ -710,6 +905,7 @@ static void RemoveComponent(int i) {
     }
     g.proj.components.erase(g.proj.components.begin() + i);
     MarkDirty();
+    RefreshAllLists();
     RefreshComponents(std::min(i, (int)g.proj.components.size() - 1));
 }
 
@@ -718,7 +914,14 @@ static void RemoveComponent(int i) {
 // ===========================================================================
 static void RefreshFiles(int select = -1) {
     std::vector<std::vector<std::wstring>> rows;
-    for (auto& f : g.proj.files) rows.push_back({f.source, f.destDir, f.recurse ? L"Yes" : L""});
+    for (auto& f : g.proj.files) {
+        std::wstring opt;
+        auto add = [&](const wchar_t* s) { opt += (opt.empty() ? L"" : L", ") + std::wstring(s); };
+        if (f.recurse) add(L"subfolders");
+        if (HasFlag(f.flags, L"onlyifdoesntexist")) add(L"don't replace");
+        if (HasFlag(f.flags, L"uninsneveruninstall")) add(L"keep on uninstall");
+        rows.push_back({f.source, f.destDir, opt, OnlyWhen(f.components, f.check)});
+    }
     SetRows(g.pages[PAGE_FILES], rows, select);
 }
 
@@ -732,10 +935,14 @@ static INT_PTR CALLBACK FileEditProc(HWND h, UINT msg, WPARAM wp, LPARAM lp) {
         SetDlgItemTextW(h, IDC_E_DEST, e->destDir.c_str());
         SendDlgItemMessageW(h, IDC_E_DEST, EM_SETCUEBANNER, TRUE, (LPARAM)L"{app}, {app}\\data, {appdata}\\MyApp, {tmp} ...");
         Check(h, IDC_E_RECURSE, e->recurse);
+        Check(h, IDC_E_KEEPEXISTING, HasFlag(e->flags, L"onlyifdoesntexist"));
+        Check(h, IDC_E_NEVERUNINST, HasFlag(e->flags, L"uninsneveruninstall"));
         InitComponentChecks(h, e->components);
+        InitCheckRow(h, e->check);
         return TRUE;
     case WM_COMMAND:
         switch (LOWORD(wp)) {
+        case IDC_E_CHECK_INSERT: InsertCondition(h); break;
         case IDC_E_SOURCE_FILE: {
             auto f = OpenFiles(h, {{L"All files", L"*.*"}}, false);
             if (!f.empty()) SetDlgItemTextW(h, IDC_E_SOURCE, MakeRelative(g.proj, f[0]).c_str());
@@ -755,12 +962,17 @@ static INT_PTR CALLBACK FileEditProc(HWND h, UINT msg, WPARAM wp, LPARAM lp) {
             if (dest.empty()) dest = L"{app}";
             if (dest[0] != L'{') {
                 Error(h, L"The destination must start with a folder constant: {app} (or a folder inside it, e.g. {app}\\data), "
-                         L"{appdata}, {localappdata}, {commonappdata}, {userdocs} or {tmp}.");
+                         L"{appdata}, {localappdata}, {commonappdata}, {autoappdata}, {userdocs}, {pf}, {userpf}, {autopf} or {tmp}.");
                 break;
             }
+            std::wstring check;
+            if (!ReadCheckRow(h, check)) break;
             e->source = src;
             e->destDir = dest;
             e->recurse = IsChecked(h, IDC_E_RECURSE);
+            SetFlag(e->flags, L"onlyifdoesntexist", IsChecked(h, IDC_E_KEEPEXISTING));
+            SetFlag(e->flags, L"uninsneveruninstall", IsChecked(h, IDC_E_NEVERUNINST));
+            e->check = check;
             e->components = ReadComponentChecks(h);
             EndDialog(h, IDOK);
             break;
@@ -814,7 +1026,7 @@ static void RefreshShortcuts(int select = -1) {
     std::vector<std::vector<std::wstring>> rows;
     for (auto& s : g.proj.shortcuts) {
         std::wstring opt = HasFlag(s.flags, L"optional") ? (HasFlag(s.flags, L"unchecked") ? L"Yes (unchecked)" : L"Yes") : L"";
-        rows.push_back({s.name, LocationLabel(s.location), s.target, opt});
+        rows.push_back({s.name, LocationLabel(s.location), s.target, opt, OnlyWhen(s.components, s.check)});
     }
     SetRows(g.pages[PAGE_SHORTCUTS], rows, select);
 }
@@ -834,8 +1046,13 @@ static INT_PTR CALLBACK ShortcutEditProc(HWND h, UINT msg, WPARAM wp, LPARAM lp)
         SendDlgItemMessageW(h, IDC_E_LOCATION, CB_SETCURSEL, loc, 0);
         FillFileCombo(GetDlgItem(h, IDC_E_TARGET), e->target, false);
         SetDlgItemTextW(h, IDC_E_PARAMS, e->params.c_str());
+        SetDlgItemTextW(h, IDC_E_WORKDIR, e->workDir.c_str());
+        SendDlgItemMessageW(h, IDC_E_WORKDIR, EM_SETCUEBANNER, TRUE, (LPARAM)L"(default) the target's folder");
+        FillFileCombo(GetDlgItem(h, IDC_E_ICON), e->icon, false);
+        SendDlgItemMessageW(h, IDC_E_ICON, CB_SETCUEBANNER, 0, (LPARAM)L"(default) the target's icon");
         SetDlgItemTextW(h, IDC_E_DESC, e->desc.c_str());
         SendDlgItemMessageW(h, IDC_E_DESC, EM_SETCUEBANNER, TRUE, (LPARAM)L"(default) Create a desktop shortcut");
+        InitCheckRow(h, e->check);
         Check(h, IDC_E_OPTIONAL, HasFlag(e->flags, L"optional"));
         Check(h, IDC_E_UNCHECKED, HasFlag(e->flags, L"unchecked"));
         EnableWindow(GetDlgItem(h, IDC_E_UNCHECKED), IsChecked(h, IDC_E_OPTIONAL));
@@ -849,6 +1066,7 @@ static INT_PTR CALLBACK ShortcutEditProc(HWND h, UINT msg, WPARAM wp, LPARAM lp)
             EnableWindow(GetDlgItem(h, IDC_E_UNCHECKED), IsChecked(h, IDC_E_OPTIONAL));
             EnableWindow(GetDlgItem(h, IDC_E_DESC), IsChecked(h, IDC_E_OPTIONAL));
             break;
+        case IDC_E_CHECK_INSERT: InsertCondition(h); break;
         case IDOK: {
             std::wstring name = sp::Trim(GetItemText(h, IDC_E_NAME)), target = sp::Trim(GetItemText(h, IDC_E_TARGET));
             if (name.empty() || target.empty()) { Error(h, L"Please enter a name and a target."); break; }
@@ -856,11 +1074,16 @@ static INT_PTR CALLBACK ShortcutEditProc(HWND h, UINT msg, WPARAM wp, LPARAM lp)
                 Error(h, L"The shortcut name cannot contain \"..\" or \":\".");
                 break;
             }
+            std::wstring check;
+            if (!ReadCheckRow(h, check)) break;
             int loc = (int)SendDlgItemMessageW(h, IDC_E_LOCATION, CB_GETCURSEL, 0, 0);
             e->name = name;
             e->location = kLocValues[loc < 0 ? 0 : loc];
             e->target = target;
             e->params = GetItemText(h, IDC_E_PARAMS);
+            e->workDir = sp::Trim(GetItemText(h, IDC_E_WORKDIR));
+            e->icon = sp::Trim(GetItemText(h, IDC_E_ICON));
+            e->check = check;
             bool optional = IsChecked(h, IDC_E_OPTIONAL);
             e->desc = optional ? GetItemText(h, IDC_E_DESC) : L"";
             e->flags = optional ? (IsChecked(h, IDC_E_UNCHECKED) ? L"optional unchecked" : L"optional") : L"";
@@ -918,8 +1141,10 @@ static std::wstring NoAmp(const std::wstring& s) {  // "&Launch" -> "Launch", "&
 static void RefreshRun(int select = -1) {
     std::vector<std::vector<std::wstring>> rows;
     for (auto& r : g.proj.run)
-        rows.push_back({HasFlag(r.flags, L"postinstall") ? L"Finish page" : L"During install", r.file, r.params, NoAmp(r.desc)});
-    for (auto& r : g.proj.uninstallRun) rows.push_back({L"Before uninstall", r.file, r.params, NoAmp(r.desc)});
+        rows.push_back({HasFlag(r.flags, L"postinstall") ? L"Finish page" : L"During install", r.file, r.params, NoAmp(r.desc),
+                        OnlyWhen(r.components, r.check)});
+    for (auto& r : g.proj.uninstallRun)
+        rows.push_back({L"Before uninstall", r.file, r.params, NoAmp(r.desc), OnlyWhen(r.components, r.check)});
     SetRows(g.pages[PAGE_RUN], rows, select);
 }
 
@@ -931,6 +1156,7 @@ struct RunEdit {
 static void UpdateRunControls(HWND h) {
     int when = (int)SendDlgItemMessageW(h, IDC_E_WHEN, CB_GETCURSEL, 0, 0);
     EnableWindow(GetDlgItem(h, IDC_E_WAIT), when != WHEN_FINISH);
+    EnableWindow(GetDlgItem(h, IDC_E_ASORIGINAL), when == WHEN_INSTALL && !IsChecked(h, IDC_E_WAIT));
     EnableWindow(GetDlgItem(h, IDC_E_CHECKED), when == WHEN_FINISH);
     EnableWindow(GetDlgItem(h, IDC_E_SKIPSILENT), when == WHEN_FINISH);
     EnableWindow(GetDlgItem(h, IDC_E_ASADMIN), when == WHEN_FINISH);
@@ -959,8 +1185,10 @@ static INT_PTR CALLBACK RunEditProc(HWND h, UINT msg, WPARAM wp, LPARAM lp) {
         Check(h, IDC_E_CHECKED, !HasFlag(r->e.flags, L"unchecked"));
         Check(h, IDC_E_SKIPSILENT, HasFlag(r->e.flags, L"skipifsilent"));
         Check(h, IDC_E_ASADMIN, HasFlag(r->e.flags, L"runascurrentuser"));
+        Check(h, IDC_E_ASORIGINAL, HasFlag(r->e.flags, L"runasoriginaluser"));
         UpdateRunControls(h);
         InitComponentChecks(h, r->e.components);
+        InitCheckRow(h, r->e.check);
         return TRUE;
     }
     case WM_COMMAND:
@@ -968,9 +1196,14 @@ static INT_PTR CALLBACK RunEditProc(HWND h, UINT msg, WPARAM wp, LPARAM lp) {
         case IDC_E_WHEN:
             if (HIWORD(wp) == CBN_SELCHANGE) UpdateRunControls(h);
             break;
+        case IDC_E_WAIT: UpdateRunControls(h); break;
+        case IDC_E_CHECK_INSERT: InsertCondition(h); break;
         case IDOK: {
             std::wstring file = sp::Trim(GetItemText(h, IDC_E_FILENAME));
             if (file.empty()) { Error(h, L"Please enter the program to run."); break; }
+            std::wstring check;
+            if (!ReadCheckRow(h, check)) break;
+            r->e.check = check;
             int when = (int)SendDlgItemMessageW(h, IDC_E_WHEN, CB_GETCURSEL, 0, 0);
             std::wstring flags;
             auto add = [&](const wchar_t* f) { if (!flags.empty()) flags += L' '; flags += f; };
@@ -981,7 +1214,7 @@ static INT_PTR CALLBACK RunEditProc(HWND h, UINT msg, WPARAM wp, LPARAM lp) {
                 if (IsChecked(h, IDC_E_ASADMIN)) add(L"runascurrentuser");
             } else {
                 if (!IsChecked(h, IDC_E_WAIT)) add(L"nowait");
-                if (when == WHEN_INSTALL && HasFlag(r->e.flags, L"runasoriginaluser")) add(L"runasoriginaluser");
+                if (when == WHEN_INSTALL && !IsChecked(h, IDC_E_WAIT) && IsChecked(h, IDC_E_ASORIGINAL)) add(L"runasoriginaluser");
             }
             if (IsChecked(h, IDC_E_HIDDEN)) add(L"hidewindow");
             r->e.file = file;
@@ -1031,6 +1264,339 @@ static void EditRun(int row, bool isNew) {
     to.push_back(r.e);
     MarkDirty();
     RefreshRun(toUninstall ? (int)(g.proj.run.size() + g.proj.uninstallRun.size() - 1) : (int)g.proj.run.size() - 1);
+}
+
+// ===========================================================================
+// Registry page
+// ===========================================================================
+static const wchar_t* const kRootValues[] = {L"HKA", L"HKCU", L"HKLM"};
+static const wchar_t* const kRootLabels[] = {L"HKA: like the installation (HKLM for all users, else HKCU)",
+                                             L"HKCU: the current user", L"HKLM: the computer (all-users installs only)"};
+static const wchar_t* const kTypeValues[] = {L"none", L"string", L"expandsz", L"multisz", L"dword", L"qword"};
+static const wchar_t* const kTypeLabels[] = {L"Key only (no value)", L"String", L"Expandable string (%VARIABLES%)",
+                                             L"Multi-string (separate the strings with {break})", L"DWORD (32-bit number)",
+                                             L"QWORD (64-bit number)"};
+
+static std::wstring RegType(const sp::RegistryEntry& r) {
+    std::wstring t = sp::Lower(sp::Trim(r.type));
+    return !t.empty() ? t : r.name.empty() && r.data.empty() ? L"none" : L"string";
+}
+
+static void RefreshRegistry(int select = -1) {
+    std::vector<std::vector<std::wstring>> rows;
+    for (auto& r : g.proj.registry) {
+        std::wstring type = RegType(r);
+        std::wstring value = type == L"none" ? L"(key only)" : r.name.empty() ? L"(Default)" : r.name;
+        std::wstring root = sp::Trim(r.root);
+        for (auto& c : root) c = towupper(c);
+        rows.push_back({root + L"\\" + r.subkey, value, type == L"none" ? L"" : r.data, OnlyWhen(r.components, r.check)});
+    }
+    SetRows(g.pages[PAGE_REGISTRY], rows, select);
+}
+
+static void UpdateRegistryControls(HWND h) {
+    int t = (int)SendDlgItemMessageW(h, IDC_E_VALTYPE, CB_GETCURSEL, 0, 0);
+    bool value = t > 0;
+    for (int id : {IDC_E_VALNAME, IDC_E_VALDATA, IDC_E_NOREPLACE}) EnableWindow(GetDlgItem(h, id), value);
+    bool whole = IsChecked(h, IDC_E_DELKEY);
+    EnableWindow(GetDlgItem(h, IDC_E_DELVALUE), value && !whole);
+    EnableWindow(GetDlgItem(h, IDC_E_DELKEYEMPTY), !whole);
+    const wchar_t* cue = t == 3 ? L"first{break}second" : t >= 4 ? L"a number, e.g. 1 or 0x10" : L"e.g. {app}";
+    SendDlgItemMessageW(h, IDC_E_VALDATA, EM_SETCUEBANNER, TRUE, (LPARAM)cue);
+}
+
+static INT_PTR CALLBACK RegistryEditProc(HWND h, UINT msg, WPARAM wp, LPARAM lp) {
+    auto* e = (sp::RegistryEntry*)GetWindowLongPtrW(h, DWLP_USER);
+    switch (msg) {
+    case WM_INITDIALOG: {
+        SetWindowLongPtrW(h, DWLP_USER, lp);
+        e = (sp::RegistryEntry*)lp;
+        int root = 0, type = 1;
+        for (int i = 0; i < 3; ++i) {
+            SendDlgItemMessageW(h, IDC_E_ROOT, CB_ADDSTRING, 0, (LPARAM)kRootLabels[i]);
+            if (IEquals(sp::Trim(e->root), kRootValues[i])) root = i;
+        }
+        std::wstring t = RegType(*e);
+        for (int i = 0; i < (int)ARRAYSIZE(kTypeValues); ++i) {
+            SendDlgItemMessageW(h, IDC_E_VALTYPE, CB_ADDSTRING, 0, (LPARAM)kTypeLabels[i]);
+            if (t == kTypeValues[i]) type = i;
+        }
+        SendDlgItemMessageW(h, IDC_E_ROOT, CB_SETCURSEL, root, 0);
+        SendDlgItemMessageW(h, IDC_E_VALTYPE, CB_SETCURSEL, type, 0);
+        SetDlgItemTextW(h, IDC_E_SUBKEY, e->subkey.c_str());
+        SendDlgItemMessageW(h, IDC_E_SUBKEY, EM_SETCUEBANNER, TRUE, (LPARAM)L"Software\\My Company\\My App");
+        SetDlgItemTextW(h, IDC_E_VALNAME, e->name.c_str());
+        SendDlgItemMessageW(h, IDC_E_VALNAME, EM_SETCUEBANNER, TRUE, (LPARAM)L"(empty) the key's default value");
+        SetDlgItemTextW(h, IDC_E_VALDATA, e->data.c_str());
+        Check(h, IDC_E_NOREPLACE, HasFlag(e->flags, L"createvalueifdoesntexist"));
+        Check(h, IDC_E_DELVALUE, HasFlag(e->flags, L"uninsdeletevalue"));
+        Check(h, IDC_E_DELKEYEMPTY, HasFlag(e->flags, L"uninsdeletekeyifempty"));
+        Check(h, IDC_E_DELKEY, HasFlag(e->flags, L"uninsdeletekey"));
+        InitComponentChecks(h, e->components);
+        InitCheckRow(h, e->check);
+        UpdateRegistryControls(h);
+        return TRUE;
+    }
+    case WM_COMMAND:
+        switch (LOWORD(wp)) {
+        case IDC_E_VALTYPE:
+            if (HIWORD(wp) == CBN_SELCHANGE) UpdateRegistryControls(h);
+            break;
+        case IDC_E_DELKEY: UpdateRegistryControls(h); break;
+        case IDC_E_CHECK_INSERT: InsertCondition(h); break;
+        case IDOK: {
+            std::wstring sub = sp::Trim(GetItemText(h, IDC_E_SUBKEY));
+            std::replace(sub.begin(), sub.end(), L'/', L'\\');
+            while (!sub.empty() && sub.front() == L'\\') sub.erase(0, 1);
+            while (!sub.empty() && sub.back() == L'\\') sub.pop_back();
+            if (sub.empty()) { Error(h, L"Please enter the registry key, e.g. Software\\My Company\\My App."); break; }
+            for (auto* r : {L"HKEY_", L"HKCU\\", L"HKLM\\", L"HKCR\\", L"HKU\\", L"HKCC\\", L"HKA\\"})
+                if (sp::IStartsWith(sub, r)) { Error(h, L"Choose the root above and enter the key without it, e.g. Software\\My Company\\My App."); sub.clear(); break; }
+            if (sub.empty()) break;
+            int type = (int)SendDlgItemMessageW(h, IDC_E_VALTYPE, CB_GETCURSEL, 0, 0);
+            std::wstring data = GetItemText(h, IDC_E_VALDATA);
+            if (type >= 4 && data.find(L'{') == std::wstring::npos) {
+                std::wstring d = sp::Trim(data);
+                bool hex = sp::IStartsWith(d, L"0x");
+                if (d.empty() || d.find_first_not_of(hex ? L"0123456789abcdefABCDEF" : L"0123456789", hex ? 2 : 0) != std::wstring::npos) {
+                    Error(h, L"The value data must be a number, in decimal or as 0x hex.");
+                    break;
+                }
+            }
+            std::wstring check;
+            if (!ReadCheckRow(h, check)) break;
+            int root = (int)SendDlgItemMessageW(h, IDC_E_ROOT, CB_GETCURSEL, 0, 0);
+            e->root = kRootValues[root < 0 ? 0 : root];
+            e->subkey = sub;
+            e->type = type > 0 ? kTypeValues[type] : (e->type.empty() ? L"" : L"none");
+            e->name = type > 0 ? GetItemText(h, IDC_E_VALNAME) : L"";
+            e->data = type > 0 ? data : L"";
+            bool whole = IsChecked(h, IDC_E_DELKEY);
+            SetFlag(e->flags, L"createvalueifdoesntexist", type > 0 && IsChecked(h, IDC_E_NOREPLACE));
+            SetFlag(e->flags, L"uninsdeletevalue", type > 0 && !whole && IsChecked(h, IDC_E_DELVALUE));
+            SetFlag(e->flags, L"uninsdeletekeyifempty", !whole && IsChecked(h, IDC_E_DELKEYEMPTY));
+            SetFlag(e->flags, L"uninsdeletekey", whole);
+            e->components = ReadComponentChecks(h);
+            e->check = check;
+            EndDialog(h, IDOK);
+            break;
+        }
+        case IDCANCEL:
+            EndDialog(h, IDCANCEL);
+            break;
+        }
+        return TRUE;
+    }
+    return FALSE;
+}
+
+static void EditRegistry(int i, bool isNew) {
+    sp::RegistryEntry e;
+    if (isNew) {
+        std::wstring pub = sp::Trim(g.proj.Get(L"AppPublisher")), app = sp::Trim(g.proj.Get(L"AppName", L"My App"));
+        e.root = L"HKA";
+        e.subkey = L"Software\\" + (pub.empty() ? app : pub + L"\\" + app);
+    } else {
+        e = g.proj.registry[i];
+    }
+    if (DialogBoxParamW(g.inst, MAKEINTRESOURCEW(IDD_EDIT_REGISTRY), g.main, RegistryEditProc, (LPARAM)&e) != IDOK) return;
+    if (isNew) { g.proj.registry.push_back(e); i = (int)g.proj.registry.size() - 1; }
+    else g.proj.registry[i] = e;
+    MarkDirty();
+    RefreshRegistry(i);
+}
+
+// ===========================================================================
+// File types page ([Associations])
+// ===========================================================================
+static void RefreshAssocs(int select = -1) {
+    std::vector<std::vector<std::wstring>> rows;
+    for (auto& a : g.proj.assocs)
+        rows.push_back({a.ext.empty() ? a.protocol + L"://" : a.ext, a.desc, a.target, OnlyWhen(a.components, a.check)});
+    SetRows(g.pages[PAGE_ASSOCS], rows, select);
+}
+
+static void UpdateAssocControls(HWND h) {
+    bool proto = SendDlgItemMessageW(h, IDC_E_KIND, CB_GETCURSEL, 0, 0) == 1;
+    SetDlgItemTextW(h, IDC_E_KEY_LABEL, proto ? L"Protoco&l:" : L"E&xtension:");
+    SendDlgItemMessageW(h, IDC_E_KEY, EM_SETCUEBANNER, TRUE, (LPARAM)(proto ? L"myapp  (for myapp://... links)" : L".mydoc"));
+    EnableWindow(GetDlgItem(h, IDC_E_PROGID), !proto);
+    std::wstring app = g.proj.Get(L"AppName", L"MyApp");
+    std::wstring cue = L"(default) " + (proto ? app : app + L" file");
+    SendDlgItemMessageW(h, IDC_E_DESC, EM_SETCUEBANNER, TRUE, (LPARAM)cue.c_str());
+}
+
+static INT_PTR CALLBACK AssocEditProc(HWND h, UINT msg, WPARAM wp, LPARAM lp) {
+    auto* a = (sp::AssocEntry*)GetWindowLongPtrW(h, DWLP_USER);
+    switch (msg) {
+    case WM_INITDIALOG: {
+        SetWindowLongPtrW(h, DWLP_USER, lp);
+        a = (sp::AssocEntry*)lp;
+        SendDlgItemMessageW(h, IDC_E_KIND, CB_ADDSTRING, 0, (LPARAM)L"File type (extension)");
+        SendDlgItemMessageW(h, IDC_E_KIND, CB_ADDSTRING, 0, (LPARAM)L"Link protocol (myapp://...)");
+        bool proto = a->ext.empty() && !a->protocol.empty();
+        SendDlgItemMessageW(h, IDC_E_KIND, CB_SETCURSEL, proto ? 1 : 0, 0);
+        SetDlgItemTextW(h, IDC_E_KEY, (proto ? a->protocol : a->ext).c_str());
+        SetDlgItemTextW(h, IDC_E_DESC, a->desc.c_str());
+        FillFileCombo(GetDlgItem(h, IDC_E_TARGET), a->target, false);
+        SetDlgItemTextW(h, IDC_E_PARAMS, a->params.c_str());
+        SendDlgItemMessageW(h, IDC_E_PARAMS, EM_SETCUEBANNER, TRUE, (LPARAM)L"(default) \"%1\": the file or link");
+        SetDlgItemTextW(h, IDC_E_ICON, a->icon.c_str());
+        SendDlgItemMessageW(h, IDC_E_ICON, EM_SETCUEBANNER, TRUE, (LPARAM)L"(default) the target's icon; or file,index");
+        SetDlgItemTextW(h, IDC_E_PROGID, a->progId.c_str());
+        std::wstring id = g.proj.Get(L"AppId", g.proj.Get(L"AppName", L"MyApp"));
+        id.erase(std::remove_if(id.begin(), id.end(), iswspace), id.end());  // as the builder does
+        SendDlgItemMessageW(h, IDC_E_PROGID, EM_SETCUEBANNER, TRUE, (LPARAM)(L"(default) " + id + L".<extension>").c_str());
+        InitComponentChecks(h, a->components);
+        InitCheckRow(h, a->check);
+        UpdateAssocControls(h);
+        return TRUE;
+    }
+    case WM_COMMAND:
+        switch (LOWORD(wp)) {
+        case IDC_E_KIND:
+            if (HIWORD(wp) == CBN_SELCHANGE) UpdateAssocControls(h);
+            break;
+        case IDC_E_CHECK_INSERT: InsertCondition(h); break;
+        case IDOK: {
+            bool proto = SendDlgItemMessageW(h, IDC_E_KIND, CB_GETCURSEL, 0, 0) == 1;
+            std::wstring key = sp::Lower(sp::Trim(GetItemText(h, IDC_E_KEY))), target = sp::Trim(GetItemText(h, IDC_E_TARGET));
+            if (proto) {
+                if (key.size() > 3 && key.compare(key.size() - 3, 3, L"://") == 0) key.resize(key.size() - 3);
+                if (key.empty() || !iswalpha(key[0]) || key.find_first_not_of(L"abcdefghijklmnopqrstuvwxyz0123456789+-.") != std::wstring::npos) {
+                    Error(h, L"The protocol must be a URL scheme such as myapp: letters, digits, + - and . only.");
+                    break;
+                }
+                bool reserved = false;
+                for (auto* r : {L"http", L"https", L"file", L"ftp", L"mailto", L"ms-settings"}) reserved |= key == r;
+                if (reserved) { Error(h, L"The " + key + L" protocol belongs to Windows or the browser."); break; }
+            } else {
+                if (!key.empty() && key[0] != L'.') key = L"." + key;
+                if (key.size() < 2 || key.find_first_of(L"\\/:*?\"<>| ", 0) != std::wstring::npos) {
+                    Error(h, L"Please enter a file extension such as .mydoc.");
+                    break;
+                }
+            }
+            if (target.empty()) { Error(h, L"Please enter the program that opens it, e.g. {app}\\MyApp.exe."); break; }
+            std::wstring progId = sp::Trim(GetItemText(h, IDC_E_PROGID));
+            if (!proto && progId.find_first_of(L"\\/ ") != std::wstring::npos) { Error(h, L"The ProgId cannot contain \\, / or spaces."); break; }
+            std::wstring check;
+            if (!ReadCheckRow(h, check)) break;
+            a->ext = proto ? L"" : key;
+            a->protocol = proto ? key : L"";
+            a->progId = proto ? L"" : progId;
+            a->desc = sp::Trim(GetItemText(h, IDC_E_DESC));
+            a->target = target;
+            a->params = GetItemText(h, IDC_E_PARAMS);
+            a->icon = sp::Trim(GetItemText(h, IDC_E_ICON));
+            a->components = ReadComponentChecks(h);
+            a->check = check;
+            EndDialog(h, IDOK);
+            break;
+        }
+        case IDCANCEL:
+            EndDialog(h, IDCANCEL);
+            break;
+        }
+        return TRUE;
+    }
+    return FALSE;
+}
+
+static void EditAssoc(int i, bool isNew) {
+    sp::AssocEntry a;
+    if (isNew) {
+        for (auto& f : ListInstalledFiles(g.proj, 500)) {
+            std::wstring l = sp::Lower(f);
+            if (l.size() > 4 && l.compare(l.size() - 4, 4, L".exe") == 0) { a.target = f; break; }
+        }
+    } else {
+        a = g.proj.assocs[i];
+    }
+    if (DialogBoxParamW(g.inst, MAKEINTRESOURCEW(IDD_EDIT_ASSOC), g.main, AssocEditProc, (LPARAM)&a) != IDOK) return;
+    if (isNew) { g.proj.assocs.push_back(a); i = (int)g.proj.assocs.size() - 1; }
+    else g.proj.assocs[i] = a;
+    MarkDirty();
+    RefreshAssocs(i);
+}
+
+// ===========================================================================
+// Cleanup page ([UninstallDelete])
+// ===========================================================================
+static const wchar_t* const kDelTypeValues[] = {L"filesandordirs", L"files", L"dirifempty"};
+static const wchar_t* const kDelTypeLabels[] = {L"Files and folders (with everything in them)", L"Files only",
+                                                L"The folder, if it is empty"};
+
+static std::wstring DelTypeLabel(const std::wstring& t) {
+    const wchar_t* shortLabels[] = {L"Files and folders", L"Files", L"Folder if empty"};
+    for (int i = 0; i < 3; ++i) if (IEquals(t, kDelTypeValues[i])) return shortLabels[i];
+    return t;
+}
+
+static void RefreshCleanup(int select = -1) {
+    std::vector<std::vector<std::wstring>> rows;
+    for (auto& d : g.proj.uninstallDelete) rows.push_back({d.name, DelTypeLabel(d.type), OnlyWhen(d.components, d.check)});
+    SetRows(g.pages[PAGE_CLEANUP], rows, select);
+}
+
+static INT_PTR CALLBACK CleanupEditProc(HWND h, UINT msg, WPARAM wp, LPARAM lp) {
+    auto* d = (sp::UninstallDeleteEntry*)GetWindowLongPtrW(h, DWLP_USER);
+    switch (msg) {
+    case WM_INITDIALOG: {
+        SetWindowLongPtrW(h, DWLP_USER, lp);
+        d = (sp::UninstallDeleteEntry*)lp;
+        int sel = 0;
+        for (int i = 0; i < 3; ++i) {
+            SendDlgItemMessageW(h, IDC_E_DELTYPE, CB_ADDSTRING, 0, (LPARAM)kDelTypeLabels[i]);
+            if (IEquals(d->type, kDelTypeValues[i])) sel = i;
+        }
+        SendDlgItemMessageW(h, IDC_E_DELTYPE, CB_SETCURSEL, sel, 0);
+        SetDlgItemTextW(h, IDC_E_DELNAME, d->name.c_str());
+        SendDlgItemMessageW(h, IDC_E_DELNAME, EM_SETCUEBANNER, TRUE, (LPARAM)L"e.g. {localappdata}\\MyApp\\cache or {app}\\logs\\*.log");
+        InitComponentChecks(h, d->components);
+        InitCheckRow(h, d->check);
+        return TRUE;
+    }
+    case WM_COMMAND:
+        switch (LOWORD(wp)) {
+        case IDC_E_CHECK_INSERT: InsertCondition(h); break;
+        case IDOK: {
+            int t = (int)SendDlgItemMessageW(h, IDC_E_DELTYPE, CB_GETCURSEL, 0, 0);
+            std::wstring type = kDelTypeValues[t < 0 ? 0 : t], name = sp::Trim(GetItemText(h, IDC_E_DELNAME));
+            std::replace(name.begin(), name.end(), L'/', L'\\');
+            std::wstring err = sp::UninstallDeleteError(type, name);
+            if (!err.empty()) { Error(h, err + L"."); SetFocus(GetDlgItem(h, IDC_E_DELNAME)); break; }
+            std::wstring check;
+            if (!ReadCheckRow(h, check)) break;
+            d->type = type;
+            d->name = name;
+            d->components = ReadComponentChecks(h);
+            d->check = check;
+            EndDialog(h, IDOK);
+            break;
+        }
+        case IDCANCEL:
+            EndDialog(h, IDCANCEL);
+            break;
+        }
+        return TRUE;
+    }
+    return FALSE;
+}
+
+static void EditCleanup(int i, bool isNew) {
+    sp::UninstallDeleteEntry d;
+    if (isNew) {
+        d.type = L"filesandordirs";
+        d.name = L"{localappdata}\\" + sp::Trim(g.proj.Get(L"AppName", L"MyApp"));
+    } else {
+        d = g.proj.uninstallDelete[i];
+    }
+    if (DialogBoxParamW(g.inst, MAKEINTRESOURCEW(IDD_EDIT_CLEANUP), g.main, CleanupEditProc, (LPARAM)&d) != IDOK) return;
+    if (isNew) { g.proj.uninstallDelete.push_back(d); i = (int)g.proj.uninstallDelete.size() - 1; }
+    else g.proj.uninstallDelete[i] = d;
+    MarkDirty();
+    RefreshCleanup(i);
 }
 
 // ===========================================================================
@@ -1087,6 +1653,33 @@ static void ListAction(HWND h, int id) {
             if (MoveItem(g.proj.components, sel, id == IDC_UP ? -1 : 1)) { MarkDirty(); RefreshComponents(sel + (id == IDC_UP ? -1 : 1)); }
             break;
         }
+    } else if (page == PAGE_REGISTRY) {
+        switch (id) {
+        case IDC_ADD: EditRegistry(-1, true); break;
+        case IDC_EDIT: if (sel >= 0) EditRegistry(sel, false); break;
+        case IDC_REMOVE: if (sel >= 0) { g.proj.registry.erase(g.proj.registry.begin() + sel); MarkDirty(); RefreshRegistry(std::min(sel, (int)g.proj.registry.size() - 1)); } break;
+        case IDC_UP: case IDC_DOWN:
+            if (MoveItem(g.proj.registry, sel, id == IDC_UP ? -1 : 1)) { MarkDirty(); RefreshRegistry(sel + (id == IDC_UP ? -1 : 1)); }
+            break;
+        }
+    } else if (page == PAGE_ASSOCS) {
+        switch (id) {
+        case IDC_ADD: EditAssoc(-1, true); break;
+        case IDC_EDIT: if (sel >= 0) EditAssoc(sel, false); break;
+        case IDC_REMOVE: if (sel >= 0) { g.proj.assocs.erase(g.proj.assocs.begin() + sel); MarkDirty(); RefreshAssocs(std::min(sel, (int)g.proj.assocs.size() - 1)); } break;
+        case IDC_UP: case IDC_DOWN:
+            if (MoveItem(g.proj.assocs, sel, id == IDC_UP ? -1 : 1)) { MarkDirty(); RefreshAssocs(sel + (id == IDC_UP ? -1 : 1)); }
+            break;
+        }
+    } else if (page == PAGE_CLEANUP) {
+        switch (id) {
+        case IDC_ADD: EditCleanup(-1, true); break;
+        case IDC_EDIT: if (sel >= 0) EditCleanup(sel, false); break;
+        case IDC_REMOVE: if (sel >= 0) { g.proj.uninstallDelete.erase(g.proj.uninstallDelete.begin() + sel); MarkDirty(); RefreshCleanup(std::min(sel, (int)g.proj.uninstallDelete.size() - 1)); } break;
+        case IDC_UP: case IDC_DOWN:
+            if (MoveItem(g.proj.uninstallDelete, sel, id == IDC_UP ? -1 : 1)) { MarkDirty(); RefreshCleanup(sel + (id == IDC_UP ? -1 : 1)); }
+            break;
+        }
     } else if (page == PAGE_RUN) {
         auto rows = RunRows();
         switch (id) {
@@ -1141,7 +1734,17 @@ static INT_PTR CALLBACK ListPageProc(HWND h, UINT msg, WPARAM wp, LPARAM lp) {
             paths.push_back(p);
         }
         DragFinish(drop);
-        if (PageIndexOf(h) == PAGE_FILES) AddFileEntries(paths);
+        if (PageIndexOf(h) != PAGE_FILES) return TRUE;
+        if (paths.size() == 1 && IsProjectFile(paths[0])) {  // a project: open it, or add it as a file
+            int r = MessageBoxW(g.main, (L"Open the project " + paths[0] + L"?\n\nChoose No to add it to the installer as a file.").c_str(),
+                                L"SetupBuilder", MB_YESNOCANCEL | MB_ICONQUESTION);
+            if (r == IDCANCEL) return TRUE;
+            if (r == IDYES) {
+                if (!g.building && ConfirmDiscard()) OpenProject(paths[0]);
+                return TRUE;
+            }
+        }
+        AddFileEntries(paths);
         return TRUE;
     }
     }
@@ -1151,6 +1754,16 @@ static INT_PTR CALLBACK ListPageProc(HWND h, UINT msg, WPARAM wp, LPARAM lp) {
 // ===========================================================================
 // Project commands
 // ===========================================================================
+// The lists whose "Only when" column shows component names, keeping their selection.
+static void RefreshAllLists() {
+    RefreshFiles(Selected(g.pages[PAGE_FILES]));
+    RefreshShortcuts(Selected(g.pages[PAGE_SHORTCUTS]));
+    RefreshRun(Selected(g.pages[PAGE_RUN]));
+    RefreshRegistry(Selected(g.pages[PAGE_REGISTRY]));
+    RefreshAssocs(Selected(g.pages[PAGE_ASSOCS]));
+    RefreshCleanup(Selected(g.pages[PAGE_CLEANUP]));
+}
+
 static void FillAll() {
     g.loading = true;
     FillAppPage();
@@ -1160,6 +1773,9 @@ static void FillAll() {
     RefreshShortcuts();
     RefreshRun();
     RefreshComponents();
+    RefreshRegistry();
+    RefreshAssocs();
+    RefreshCleanup();
     g.loading = false;
     UpdateTitle();
 }
@@ -1176,6 +1792,7 @@ static bool SaveAs() {
     }
     g.dirty = false;
     FillAll();  // paths may have been rebased relative to the new location
+    AddRecent(g.proj.path);
     return true;
 }
 
@@ -1189,6 +1806,7 @@ static bool Save() {
     }
     g.dirty = false;
     UpdateTitle();
+    AddRecent(g.proj.path);
     return true;
 }
 
@@ -1200,6 +1818,87 @@ static bool ConfirmDiscard() {
     return r == IDNO || Save();
 }
 
+// ---- Recent projects (File menu), kept in HKCU\Software\SetupBuilder\Recent ----
+static const wchar_t kSettingsKey[] = L"Software\\SetupBuilder";
+
+static std::vector<std::wstring> LoadRecent() {
+    std::vector<std::wstring> v;
+    DWORD size = 0;
+    if (RegGetValueW(HKEY_CURRENT_USER, kSettingsKey, L"Recent", RRF_RT_REG_MULTI_SZ, nullptr, nullptr, &size) != ERROR_SUCCESS || !size)
+        return v;
+    std::wstring buf(size / sizeof(wchar_t) + 2, L'\0');
+    if (RegGetValueW(HKEY_CURRENT_USER, kSettingsKey, L"Recent", RRF_RT_REG_MULTI_SZ, nullptr, buf.data(), &size) != ERROR_SUCCESS)
+        return v;
+    for (const wchar_t* p = buf.c_str(); *p && v.size() < ID_FILE_MRU_LAST - ID_FILE_MRU_FIRST + 1; p += wcslen(p) + 1) v.push_back(p);
+    return v;
+}
+
+static void SaveRecent(const std::vector<std::wstring>& v) {
+    std::wstring multi;
+    for (auto& s : v) multi += s + L'\0';
+    multi += L'\0';
+    HKEY k;
+    if (RegCreateKeyExW(HKEY_CURRENT_USER, kSettingsKey, 0, nullptr, 0, KEY_SET_VALUE, nullptr, &k, nullptr) != ERROR_SUCCESS) return;
+    RegSetValueExW(k, L"Recent", 0, REG_MULTI_SZ, (const BYTE*)multi.data(), (DWORD)(multi.size() * sizeof(wchar_t)));
+    RegCloseKey(k);
+}
+
+static std::wstring ShortPath(const std::wstring& p) {
+    if (p.size() <= 60) return p;
+    size_t leaf = p.find_last_of(L'\\');
+    size_t parent = leaf == std::wstring::npos || leaf == 0 ? std::wstring::npos : p.find_last_of(L'\\', leaf - 1);
+    return parent == std::wstring::npos ? p : p.substr(0, 3) + L"..." + p.substr(parent);
+}
+
+// Rebuilds the File menu: the fixed commands, then the recent projects.
+static void UpdateRecentMenu() {
+    HMENU file = GetSubMenu(GetMenu(g.main), 0);
+    while (GetMenuItemCount(file) > 0) DeleteMenu(file, 0, MF_BYPOSITION);
+    AppendMenuW(file, MF_STRING, ID_FILE_NEW, L"&New\tCtrl+N");
+    AppendMenuW(file, MF_STRING, ID_FILE_OPEN, L"&Open...\tCtrl+O");
+    AppendMenuW(file, MF_STRING, ID_FILE_SAVE, L"&Save\tCtrl+S");
+    AppendMenuW(file, MF_STRING, ID_FILE_SAVEAS, L"Save &As...");
+    auto recent = LoadRecent();
+    if (!recent.empty()) {
+        AppendMenuW(file, MF_SEPARATOR, 0, nullptr);
+        for (size_t i = 0; i < recent.size(); ++i) {
+            std::wstring label = L"&" + std::to_wstring(i + 1) + L"  " + ShortPath(recent[i]);
+            std::wstring escaped;  // a literal & in a path
+            for (size_t c = 0; c < label.size(); ++c) { escaped += label[c]; if (c > 0 && label[c] == L'&') escaped += L'&'; }
+            AppendMenuW(file, MF_STRING | (g.building ? MF_GRAYED : 0), ID_FILE_MRU_FIRST + i, escaped.c_str());
+        }
+    }
+    AppendMenuW(file, MF_SEPARATOR, 0, nullptr);
+    AppendMenuW(file, MF_STRING, ID_FILE_EXIT, L"E&xit");
+    if (g.building) {
+        EnableMenuItem(file, ID_FILE_NEW, MF_GRAYED);
+        EnableMenuItem(file, ID_FILE_OPEN, MF_GRAYED);
+    }
+    DrawMenuBar(g.main);
+}
+
+static void AddRecent(const std::wstring& path) {
+    if (path.empty()) return;
+    auto v = LoadRecent();
+    v.erase(std::remove_if(v.begin(), v.end(), [&](const std::wstring& s) { return IEquals(s, path); }), v.end());
+    v.insert(v.begin(), path);
+    if (v.size() > ID_FILE_MRU_LAST - ID_FILE_MRU_FIRST + 1) v.resize(ID_FILE_MRU_LAST - ID_FILE_MRU_FIRST + 1);
+    SaveRecent(v);
+    UpdateRecentMenu();
+}
+
+static void RemoveRecent(const std::wstring& path) {
+    auto v = LoadRecent();
+    v.erase(std::remove_if(v.begin(), v.end(), [&](const std::wstring& s) { return IEquals(s, path); }), v.end());
+    SaveRecent(v);
+    UpdateRecentMenu();
+}
+
+static bool IsProjectFile(const std::wstring& path) {
+    std::wstring l = sp::Lower(path);
+    return l.size() > 6 && l.compare(l.size() - 6, 6, L".setup") == 0 && !(GetFileAttributesW(path.c_str()) & FILE_ATTRIBUTE_DIRECTORY);
+}
+
 static void OpenProject(const std::wstring& path) {
     try {
         g.proj = LoadProject(path);
@@ -1207,6 +1906,7 @@ static void OpenProject(const std::wstring& path) {
         Error(g.main, e.message);
         return;
     }
+    AddRecent(g.proj.path);
     g.dirty = false;
     SetWindowTextW(g.log, L"");
     SendMessageW(g.progress, PBM_SETPOS, 0, 0);
@@ -1225,6 +1925,49 @@ static void SetBuilding(bool on) {
         EnableMenuItem(menu, id, on ? MF_GRAYED : MF_ENABLED);
     ModifyMenuW(menu, ID_BUILD_BUILD, MF_BYCOMMAND | MF_STRING, ID_BUILD_BUILD, on ? L"&Cancel Build\tF9" : L"&Build Installer\tF9");
     EnableWindow(GetDlgItem(g.main, IDC_TEST), !on && !g.lastOutput.empty() && GetFileAttributesW(g.lastOutput.c_str()) != INVALID_FILE_ATTRIBUTES);
+    UpdateRecentMenu();  // recent projects cannot be opened during a build
+}
+
+// ---- Code signing (a setting of this user, not of the project) -------------------
+static INT_PTR CALLBACK SigningProc(HWND h, UINT msg, WPARAM wp, LPARAM) {
+    switch (msg) {
+    case WM_INITDIALOG: {
+        bool on = false;
+        std::wstring cmd = SavedSignTool(&on);
+        SetDlgItemTextW(h, IDC_SIGN_CMD, cmd.c_str());
+        Check(h, IDC_SIGN_ENABLE, on);
+        wchar_t env[8];
+        if (GetEnvironmentVariableW(L"SETUPBUILDER_SIGNTOOL", env, ARRAYSIZE(env)))
+            SetDlgItemTextW(h, IDC_SIGN_NOTE, L"The SETUPBUILDER_SIGNTOOL environment variable is set; its command is used instead of this one.");
+        return TRUE;
+    }
+    case WM_COMMAND:
+        switch (LOWORD(wp)) {
+        case IDOK: {
+            std::wstring cmd = sp::Trim(GetItemText(h, IDC_SIGN_CMD));
+            for (auto& c : cmd) if (c == L'\r' || c == L'\n') c = L' ';
+            bool on = IsChecked(h, IDC_SIGN_ENABLE);
+            if (on && cmd.find(L"$f") == std::wstring::npos) {
+                Error(h, L"The command must contain $f where the file name goes, e.g.\n\n"
+                         L"signtool sign /a /fd sha256 /tr http://timestamp.digicert.com /td sha256 $f");
+                break;
+            }
+            try {
+                SaveSignTool(cmd, on);
+            } catch (const BuildError& e) {
+                Error(h, e.message);
+                break;
+            }
+            EndDialog(h, IDOK);
+            break;
+        }
+        case IDCANCEL:
+            EndDialog(h, IDCANCEL);
+            break;
+        }
+        return TRUE;
+    }
+    return FALSE;
 }
 
 static void StartBuild() {
@@ -1246,9 +1989,11 @@ static void StartBuild() {
     if (g.worker.joinable()) g.worker.join();
     Project copy = g.proj;
     HWND wnd = g.main;
-    g.worker = std::thread([copy, wnd]() {
+    std::wstring signTool = ConfiguredSignTool();
+    g.worker = std::thread([copy, wnd, signTool]() {
         CoInitializeEx(nullptr, COINIT_MULTITHREADED);
         BuildCallbacks cb;
+        cb.signTool = signTool;
         cb.log = [wnd](const std::wstring& s) { PostMessageW(wnd, WM_APP_LOG, 0, (LPARAM) new std::wstring(s)); };
         cb.progress = [wnd](ULONGLONG done, ULONGLONG total) {
             PostMessageW(wnd, WM_APP_PROGRESS, total ? (WPARAM)(done * 1000 / total) : 1000, 0);
@@ -1319,7 +2064,8 @@ static INT_PTR CALLBACK MainProc(HWND h, UINT msg, WPARAM wp, LPARAM lp) {
         SendMessageW(h, WM_SETICON, ICON_SMALL, (LPARAM)g.iconSmall);
         SendMessageW(g.log, EM_SETLIMITTEXT, 0, 0);
         SendMessageW(g.progress, PBM_SETRANGE32, 0, 1000);
-        const wchar_t* titles[] = {L"Application", L"Files", L"Shortcuts", L"Run Programs", L"Components", L"Options", L"Web UI"};
+        const wchar_t* titles[] = {L"Application", L"Files", L"Shortcuts", L"Run Programs", L"Components",
+                                   L"Registry", L"File Types", L"Cleanup", L"Options", L"Web UI"};
         for (int i = 0; i < PAGE_COUNT; ++i) {
             TCITEMW ti = {TCIF_TEXT};
             ti.pszText = (LPWSTR)titles[i];
@@ -1327,14 +2073,20 @@ static INT_PTR CALLBACK MainProc(HWND h, UINT msg, WPARAM wp, LPARAM lp) {
         }
         struct { int id; DLGPROC proc; } pages[] = {{IDD_PAGE_APP, AppPageProc}, {IDD_PAGE_FILES, ListPageProc},
                                                     {IDD_PAGE_SHORTCUTS, ListPageProc}, {IDD_PAGE_RUN, ListPageProc},
-                                                    {IDD_PAGE_COMPONENTS, ListPageProc},
+                                                    {IDD_PAGE_COMPONENTS, ListPageProc}, {IDD_PAGE_REGISTRY, ListPageProc},
+                                                    {IDD_PAGE_ASSOCS, ListPageProc}, {IDD_PAGE_CLEANUP, ListPageProc},
                                                     {IDD_PAGE_OPTIONS, OptionsPageProc}, {IDD_PAGE_WEBUI, WebUiPageProc}};
         for (int i = 0; i < PAGE_COUNT; ++i)
             g.pages[i] = CreateDialogParamW(g.inst, MAKEINTRESOURCEW(pages[i].id), h, pages[i].proc, 0);
-        InitList(g.pages[PAGE_FILES], {{L"Source", 190}, {L"Destination", 110}, {L"Subfolders", 50}});
-        InitList(g.pages[PAGE_SHORTCUTS], {{L"Name", 90}, {L"Location", 60}, {L"Target", 145}, {L"Optional", 55}});
-        InitList(g.pages[PAGE_RUN], {{L"When", 65}, {L"Program", 135}, {L"Parameters", 75}, {L"Description", 75}});
+        InitList(g.pages[PAGE_FILES], {{L"Source", 135}, {L"Destination", 85}, {L"Options", 65}, {L"Only when", 70}});
+        InitList(g.pages[PAGE_SHORTCUTS], {{L"Name", 80}, {L"Location", 55}, {L"Target", 115}, {L"Optional", 45}, {L"Only when", 60}});
+        InitList(g.pages[PAGE_RUN], {{L"When", 60}, {L"Program", 115}, {L"Parameters", 65}, {L"Description", 55}, {L"Only when", 60}});
         InitList(g.pages[PAGE_COMPONENTS], {{L"Description", 150}, {L"Name", 80}, {L"Install", 80}, {L"Used by", 45}});
+        InitList(g.pages[PAGE_REGISTRY], {{L"Key", 150}, {L"Value", 65}, {L"Data", 75}, {L"Only when", 65}});
+        InitList(g.pages[PAGE_ASSOCS], {{L"Type", 60}, {L"Description", 95}, {L"Opens with", 125}, {L"Only when", 75}});
+        InitList(g.pages[PAGE_CLEANUP], {{L"Path", 200}, {L"Removes", 75}, {L"Only when", 80}});
+        DragAcceptFiles(h, TRUE);  // a .setup file dropped on the window opens it
+        UpdateRecentMenu();
         DragAcceptFiles(g.pages[PAGE_FILES], TRUE);
         LayoutPages();
         ShowPage(0);
@@ -1378,14 +2130,40 @@ static INT_PTR CALLBACK MainProc(HWND h, UINT msg, WPARAM wp, LPARAM lp) {
         case IDC_TEST:
         case ID_BUILD_TEST: if (!g.building) TestInstaller(); break;
         case ID_BUILD_FOLDER: OpenOutputFolder(); break;
+        case ID_BUILD_SIGNING: DialogBoxW(g.inst, MAKEINTRESOURCEW(IDD_SIGNING), h, SigningProc); break;
+        case ID_FILE_MRU_FIRST: case ID_FILE_MRU_FIRST + 1: case ID_FILE_MRU_FIRST + 2: case ID_FILE_MRU_FIRST + 3:
+        case ID_FILE_MRU_FIRST + 4: case ID_FILE_MRU_FIRST + 5: case ID_FILE_MRU_FIRST + 6: case ID_FILE_MRU_LAST: {
+            auto recent = LoadRecent();
+            size_t i = LOWORD(wp) - ID_FILE_MRU_FIRST;
+            if (g.building || i >= recent.size() || !ConfirmDiscard()) break;
+            if (GetFileAttributesW(recent[i].c_str()) == INVALID_FILE_ATTRIBUTES) {
+                Error(h, L"The project no longer exists:\n" + recent[i]);
+                RemoveRecent(recent[i]);
+                break;
+            }
+            OpenProject(recent[i]);
+            break;
+        }
         case ID_HELP_ABOUT:
-            MessageBoxW(h, L"SetupBuilder 2.6.1\n\nBuilds Windows installers with a classic setup wizard, LZMS or LZMA2 "
+            MessageBoxW(h, L"SetupBuilder 2.7.0\n\nBuilds Windows installers with a classic setup wizard, LZMS or LZMA2 "
                            L"compression, shortcuts, post-install programs, an uninstaller and an entry in "
                            L"Settings > Apps.\n\nCommand-line compiler: SetupBuilderCmd.exe <project.setup>",
                         L"About SetupBuilder", MB_OK | MB_ICONINFORMATION);
             break;
         }
         return TRUE;
+    case WM_DROPFILES: {  // dropped anywhere but the Files list: open a project
+        HDROP drop = (HDROP)wp;
+        std::wstring p(DragQueryFileW(drop, 0, nullptr, 0), L'\0');
+        DragQueryFileW(drop, 0, p.data(), (UINT)p.size() + 1);
+        DragFinish(drop);
+        if (!IsProjectFile(p)) {
+            Error(h, L"Drop a .setup project here to open it. To add files to the installer, drop them on the list on the Files tab.");
+        } else if (!g.building && ConfirmDiscard()) {
+            OpenProject(p);
+        }
+        return TRUE;
+    }
     case WM_APP_LOG: {
         std::wstring* s = (std::wstring*)lp;
         AppendLog(*s);

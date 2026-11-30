@@ -540,9 +540,24 @@ static std::wstring RunExecJob(ExecJob j) {
         si.wShowWindow = (WORD)(j.hidden ? SW_HIDE : SW_SHOWNORMAL);
         std::wstring cmd = L"\"" + j.file + L"\"" + (j.args.empty() ? L"" : L" " + j.args);
         PROCESS_INFORMATION pi = {};
-        BOOL started = CreateProcessW(nullptr, cmd.data(), nullptr, nullptr, TRUE, j.hidden ? CREATE_NO_WINDOW : 0, nullptr,
-                                      j.cwd.empty() ? nullptr : j.cwd.c_str(), &si, &pi);
-        DWORD startErr = GetLastError();
+        // Only the pipe and NUL are inherited, never other handles of setup
+        // (such as the uninstaller's result pipe).
+        HANDLE inherit[2] = {wr, nul};
+        SIZE_T attrSize = 0;
+        InitializeProcThreadAttributeList(nullptr, 1, 0, &attrSize);
+        std::vector<BYTE> attrBuf(attrSize);
+        auto attrs = (LPPROC_THREAD_ATTRIBUTE_LIST)attrBuf.data();
+        bool listOk = nul != INVALID_HANDLE_VALUE && InitializeProcThreadAttributeList(attrs, 1, 0, &attrSize) &&
+                      UpdateProcThreadAttribute(attrs, 0, PROC_THREAD_ATTRIBUTE_HANDLE_LIST, inherit, sizeof(inherit), nullptr, nullptr);
+        STARTUPINFOEXW six = {};
+        six.StartupInfo = si;
+        six.StartupInfo.cb = sizeof(six);
+        six.lpAttributeList = attrs;
+        BOOL started = listOk && CreateProcessW(nullptr, cmd.data(), nullptr, nullptr, TRUE,
+                                                (j.hidden ? CREATE_NO_WINDOW : 0) | EXTENDED_STARTUPINFO_PRESENT, nullptr,
+                                                j.cwd.empty() ? nullptr : j.cwd.c_str(), &six.StartupInfo, &pi);
+        DWORD startErr = listOk ? GetLastError() : ERROR_INVALID_HANDLE;
+        if (listOk) DeleteProcThreadAttributeList(attrs);
         CloseHandle(wr);
         if (nul != INVALID_HANDLE_VALUE) CloseHandle(nul);
         if (!started) { CloseHandle(rd); return fail(L"Unable to run \"" + j.file + L"\": " + ErrText(startErr)); }
@@ -745,7 +760,8 @@ static void HandleWebCommand(WebCmd& c) {
         if (c.args[L"hidden"].t == JValue::kBool) j->hidden = c.args[L"hidden"].b;
         if (c.args[L"capture"].t == JValue::kBool) j->capture = c.args[L"capture"].b;
         if (c.args[L"elevate"].t == JValue::kBool) j->elevate = c.args[L"elevate"].b;
-        if (c.args[L"timeout"].t == JValue::kNum && c.args[L"timeout"].n > 0) j->timeout = (DWORD)c.args[L"timeout"].n;
+        if (c.args[L"timeout"].t == JValue::kNum && c.args[L"timeout"].n > 0)  // also infinity and NaN, without undefined casts
+            j->timeout = c.args[L"timeout"].n < 4294967294.0 ? (DWORD)c.args[L"timeout"].n : INFINITE;
         if (j->file.empty()) { delete j; return WebFail(c, L"exec: 'file' is required"); }
         // Runs on a worker thread so the page stays responsive; replies via WM_APP_WEBREPLY.
         HANDLE t = CreateThread(nullptr, 0, ExecThread, j, 0, nullptr);
@@ -906,7 +922,8 @@ static void HandleWebCommand(WebCmd& c) {
             if (dv.t != JValue::kArr) return WebFail(c, L"setRegistryValue: a multistring needs 'data' as an array of strings");
             for (auto& part : dv.a) data += (data.empty() ? L"" : L"\x1E") + part.Text();  // SetRegValue's separator
         } else if (dv.t == JValue::kNum) {
-            if (dv.n < 0 || dv.n != (double)(ULONGLONG)dv.n) return WebFail(c, L"setRegistryValue: numbers must be whole and not negative");
+            if (!(dv.n >= 0 && dv.n < 18446744073709551616.0) || dv.n != (double)(ULONGLONG)dv.n)  // NaN fails the first test
+                return WebFail(c, L"setRegistryValue: numbers must be whole and not negative");
             data = std::to_wstring((ULONGLONG)dv.n);
         } else if (dv.t == JValue::kStr) {
             data = dv.s;
@@ -1077,7 +1094,10 @@ static void ConfigureWebView(HWND h) {
             if (!ok || msg.t != JValue::kObj) return S_OK;
             WebCmd* c = new WebCmd;
             c->cmd = msg[L"cmd"].Text();
-            if (msg[L"id"].t == JValue::kNum) c->id = std::to_wstring((long long)msg[L"id"].n);
+            if (msg[L"id"].t == JValue::kNum) {
+                double n = msg[L"id"].n;  // the bridge's ids are small whole numbers; anything else gets 0
+                c->id = std::to_wstring(n >= -9.0e15 && n <= 9.0e15 ? (long long)n : 0LL);
+            }
             c->args = msg[L"args"];
             // Handle outside the WebView2 callback: commands may show modal dialogs.
             PostMessageW(gw.wnd, WM_APP_WEBCMD, 0, (LPARAM)c);
@@ -1095,6 +1115,22 @@ static void ConfigureWebView(HWND h) {
                 if (!IStartsWith(u, kWebOrigin)) {
                     args->put_Cancel(TRUE);
                     OpenExternally(u);
+                }
+            }
+            return S_OK;
+        }).Get(),
+        nullptr);
+    // Frames may show only setup's own pages (and blank or srcdoc ones), so
+    // other content cannot be framed in next to the page.
+    gw.web->add_FrameNavigationStarting(
+        Callback<ICoreWebView2NavigationStartingEventHandler>([](ICoreWebView2*, ICoreWebView2NavigationStartingEventArgs* args) {
+            LPWSTR uri = nullptr;
+            if (SUCCEEDED(args->get_Uri(&uri))) {
+                std::wstring u = uri;
+                CoTaskMemFree(uri);
+                if (!IStartsWith(u, kWebOrigin) && !IEquals(u, L"about:blank") && !IEquals(u, L"about:srcdoc")) {
+                    Log(L"Web UI: blocked a frame navigating to " + u);
+                    args->put_Cancel(TRUE);
                 }
             }
             return S_OK;
@@ -1151,7 +1187,9 @@ static void ConfigureWebView(HWND h) {
         }).Get(),
         nullptr);
 
-    std::wstring script = L"window.__setupInfo = " + InfoJson() + L";\n" + kWebShim;
+    // Only the top-level page of setup gets the API and setup.info, not frames.
+    std::wstring script = L"if (window === window.top && location.origin === 'https://setup.local') {\nwindow.__setupInfo = " + InfoJson() +
+                          L";\n" + kWebShim + L"\n}";
     gw.web->AddScriptToExecuteOnDocumentCreated(
         script.c_str(),
         Callback<ICoreWebView2AddScriptToExecuteOnDocumentCreatedCompletedHandler>([](HRESULT hr, LPCWSTR) {
@@ -1180,7 +1218,7 @@ static void CleanStaleWebViewFolders(const std::wstring& tempDir) {
         // to somewhere else while it is being deleted.
         HANDLE lock = LockDir(path, g.elevated);
         if (lock == INVALID_HANDLE_VALUE) continue;
-        DeleteTree(path);
+        DeleteTreeNoFollow(path);  // links inside are removed, never followed
         CloseHandle(lock);
         RemoveDirectoryW(path.c_str());
         Log(L"Removed stale WebView2 folder: " + std::wstring(fd.cFileName));
@@ -1189,9 +1227,15 @@ static void CleanStaleWebViewFolders(const std::wstring& tempDir) {
 }
 
 static bool StartWebView(HWND h) {
-    wchar_t tmp[MAX_PATH];
-    GetTempPathW(MAX_PATH, tmp);
-    CleanStaleWebViewFolders(tmp);
+    CleanStaleWebViewFolders(TempBase());
+    // Elevated, the page must not be affected by settings the user can make:
+    // these environment variables (also set in HKCU\Environment) would choose
+    // another browser executable, add arguments such as a remote debugging
+    // port through which anyone could drive the page, or move its data.
+    if (g.elevated)
+        for (auto* v : {L"WEBVIEW2_BROWSER_EXECUTABLE_FOLDER", L"WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS", L"WEBVIEW2_USER_DATA_FOLDER",
+                        L"WEBVIEW2_RELEASE_CHANNEL_PREFERENCE", L"WEBVIEW2_PIPE_FOR_SCRIPT_DEBUGGER"})
+            SetEnvironmentVariableW(v, nullptr);
     gw.userDataDir = PrivateTempDir(L"SetupWebView2-");
     if (gw.userDataDir.empty()) { gw.failReason = L"a temporary folder could not be created"; return false; }
     HRESULT hr = CreateCoreWebView2EnvironmentWithOptions(

@@ -230,6 +230,47 @@ struct AssocEntry {
     int line = 0;
 };
 
+// [UninstallDelete]: extra files or folders the uninstaller removes, such as
+// logs or caches the app created. type: files, filesandordirs or dirifempty.
+struct UninstallDeleteEntry {
+    std::wstring type, name, check, components;
+    int line = 0;
+};
+
+// Why an [UninstallDelete] Name is not allowed, or "" if it is. The builder and
+// the uninstaller both check it, so a project can never make the uninstaller
+// delete a whole profile folder (or whatever folder the user installed into):
+// the path starts with {app} or a data folder constant, then names a folder or
+// file below it without wildcards, has no "..", no part that Windows would
+// trim (ending in a dot or space), and wildcards only in its last part.
+inline std::wstring UninstallDeleteError(const std::wstring& type, const std::wstring& name) {
+    if (type != L"files" && type != L"filesandordirs" && type != L"dirifempty")
+        return L"Type must be files, filesandordirs or dirifempty";
+    static const wchar_t* const roots[] = {L"{app}", L"{localappdata}", L"{appdata}", L"{commonappdata}", L"{autoappdata}", L"{userdocs}"};
+    std::wstring n = name;
+    for (auto& c : n) if (c == L'/') c = L'\\';
+    const wchar_t* root = nullptr;
+    for (auto* r : roots)
+        if (IStartsWith(n, std::wstring(r) + L"\\")) root = r;
+    if (!root) return L"Name must start with {app}, {localappdata}, {appdata}, {commonappdata}, {autoappdata} or {userdocs}, followed by \\";
+    std::wstring rest = n.substr(wcslen(root) + 1);
+    std::vector<std::wstring> parts;
+    for (auto& p : Split(rest, L'\\')) parts.push_back(p);
+    if (parts.empty() || parts[0].empty()) return L"Name must name a file or folder below " + std::wstring(root);
+    for (size_t i = 0; i < parts.size(); ++i) {
+        const std::wstring& p = parts[i];
+        if (p.empty() || p == L"." || p == L"..") return L"Name cannot contain empty parts, \".\" or \"..\"";
+        if (p.back() == L'.' || p.back() == L' ') return L"A part of Name cannot end with a dot or a space: \"" + p + L"\"";
+        if (p.find_first_of(L"{}:\"<>|") != std::wstring::npos) return L"Name contains a character that is not allowed: " + p;
+        bool wild = p.find_first_of(L"*?") != std::wstring::npos;
+        if (wild && (i + 1 < parts.size() || type == L"dirifempty")) return L"Wildcards (* ?) are only allowed in the last part, and not with dirifempty";
+        if (wild && i == 0)
+            return IEquals(root, L"{app}") ? L"Name a folder inside {app} first, e.g. {app}\\logs\\* ({app} is the folder the user chose)"
+                                           : L"Name the app's own folder first, e.g. " + std::wstring(root) + L"\\MyApp\\*";
+    }
+    return L"";
+}
+
 // Per-file options from [Files] (dest is the path inside the payload, e.g.
 // "data\x.txt" or "{appdata}\MyApp\x.txt").
 struct FileRule {
@@ -260,6 +301,7 @@ struct Config {
     std::vector<ShortcutEntry> shortcuts;
     std::vector<RegistryEntry> registry;
     std::vector<AssocEntry> assocs;
+    std::vector<UninstallDeleteEntry> uninstallDelete;
     std::vector<FileRule> fileRules;
     std::vector<ComponentEntry> components;
 
@@ -289,6 +331,7 @@ struct Config {
         for (auto& r : registry) line(L"G", {&r.root, &r.subkey, &r.type, &r.name, &r.data, &r.flags, &r.check, &r.components});
         for (auto& a : assocs)
             line(L"A", {&a.ext, &a.protocol, &a.progId, &a.desc, &a.target, &a.params, &a.icon, &a.check, &a.components});
+        for (auto& d : uninstallDelete) line(L"D", {&d.type, &d.name, &d.check, &d.components});
         for (auto& f : fileRules) line(L"X", {&f.dest, &f.flags, &f.check, &f.components});
         for (auto& c : components) line(L"C", {&c.name, &c.desc, &c.flags, &c.size});
         for (auto& h : shared) line(L"H", {&h.size, &h.members});
@@ -306,6 +349,7 @@ struct Config {
             else if (f[0] == L"S") shortcuts.push_back({f[1], f[2], f[3], f[4], f[5], f[6], f[7], f[8], f[9], f[10]});
             else if (f[0] == L"G") registry.push_back({f[1], f[2], f[3], f[4], f[5], f[6], f[7], f[8]});
             else if (f[0] == L"A") assocs.push_back({f[1], f[2], f[3], f[4], f[5], f[6], f[7], f[8], f[9]});
+            else if (f[0] == L"D") uninstallDelete.push_back({f[1], f[2], f[3], f[4]});
             else if (f[0] == L"X") fileRules.push_back({f[1], f[2], f[3], f[4]});
             else if (f[0] == L"C") components.push_back({f[1], f[2], f[3], f[4]});
             else if (f[0] == L"H") shared.push_back({f[1], f[2]});

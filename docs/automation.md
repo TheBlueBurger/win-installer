@@ -29,6 +29,16 @@ Exit codes:
 
 `/O<file>` overrides `OutputFile`.
 
+To sign the output, pass `/SIGN="command"` with `$f` where the file name goes,
+or set the `SETUPBUILDER_SIGNTOOL` environment variable on the build machine.
+SetupBuilder signs `uninstall.exe` before embedding it, then the installer; a
+failing sign command fails the build (exit code `1`). `/NOSIGN` turns signing
+off, also when it is turned on in the GUI.
+
+```powershell
+& $sb MyApp.setup /Q "/SIGN=signtool sign /sha1 $thumbprint /fd sha256 /tr http://timestamp.digicert.com /td sha256 `$f"
+```
+
 Paths in a project (`Source:`, `LicenseFile`, `CustomUI`, `OutputFile`, ...)
 are relative to the **project file**, not to the current folder. A script that
 writes a project somewhere else should use absolute paths.
@@ -55,7 +65,11 @@ project defines. To keep test runs from touching anything real:
   (failed or some items could not be removed) or `2` (cancelled).
   Close the app first: a silent uninstall never asks about files in use. It
   logs the programs using them ("Files are in use by:"), leaves those files
-  behind and returns `1`.
+  behind and returns `1`. With `/CLOSEAPPS`, it asks those programs to close
+  first.
+- A silent update over a running app fails on the first file in use and is
+  rolled back. Pass `/CLOSEAPPS` to have setup ask the programs to close
+  first, or `/WAITPID=` when the app starts the update itself.
 
 Installer exit codes:
 
@@ -63,6 +77,9 @@ Installer exit codes:
 - `1`: failed. Changes are rolled back.
 - `2`: cancelled.
 - `3`: not installed (only with `/UPDATE`).
+- `4`: a newer version is installed, so nothing was changed. Pass
+  `/ALLOWDOWNGRADE` to install the older version anyway, for example to test
+  an update from an older version after a newer one was installed.
 
 Wait for the process itself, not for its children. In PowerShell,
 `Start-Process -Wait` also waits for every process the installer starts (a
@@ -115,6 +132,11 @@ WebView2 supports. Set this environment variable for the setup process:
 ```
 WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS=--remote-debugging-port=9333
 ```
+
+This works only for setups that run without administrator rights (per-user
+installs, which is what tests should use anyway). An elevated setup ignores
+the `WEBVIEW2_*` environment variables, because whoever can set them could
+otherwise drive the page.
 
 Then connect to `http://127.0.0.1:9333/json`, pick the target whose `url`
 starts with `https://setup.local/`, open its `webSocketDebuggerUrl`, and send

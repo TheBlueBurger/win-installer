@@ -7,10 +7,13 @@ the existing installation in place.
 
 ## Checklist for every new version
 
-1. **Change `AppVersion`.** It is what Settings > Apps shows and what the
-   installer's file version is made of. Setup does not compare versions: it
-   installs whatever version it contains, so an older setup run later
-   replaces a newer installation.
+1. **Raise `AppVersion`.** It is what Settings > Apps shows and what the
+   installer's file version is made of. Setup compares it with the installed
+   version: an older setup run later asks before it replaces a newer
+   installation, and a silent one refuses with exit code `4`
+   (`/ALLOWDOWNGRADE` overrides that). Only the numbers at the start count
+   (`2.6.1` in `2.6.1 beta`). A setup without a Settings > Apps entry
+   (`CreateUninstallRegKey=no`) has no installed version to compare with.
 2. **Keep `AppId` exactly the same.** Setup finds the existing installation by
    `AppId`: its Settings > Apps entry, its install folder and its
    `uninstall.dat`. A different `AppId` installs a second copy next to the
@@ -23,7 +26,9 @@ the existing installation in place.
 4. **Update your files** in `[Files]`, then build.
 5. **Test the update**, not only a fresh install (see
    [Testing an update](#testing-an-update)).
-6. **Sign the installer** if you sign your releases, and publish it.
+6. **Sign it** if you sign your releases (**Build > Code Signing**, or
+   `SetupBuilderCmd /SIGN=`; this also signs the uninstaller inside), and
+   publish it.
 
 ### Set `AppId` before your first release
 
@@ -39,7 +44,10 @@ Setup installs over the old version in place; it does not uninstall it first.
 
 - **Install folder:** the one the old version was installed to, whatever
   `DefaultDirName` says now. Changing `DefaultDirName` only affects new
-  installations. `/DIR=` overrides it.
+  installations. An update cannot move the app: a different folder on the
+  folder page or in `/DIR=` is refused (a silent update exits with `1`),
+  because the old folder and its uninstaller would be left behind. To move
+  the app, uninstall it first.
 - **Components:** the ones installed before are preselected (and kept by a
   silent update unless `/COMPONENTS=` is given). A component added in this
   version is selected unless it is `unchecked`. A component the user clears is
@@ -68,14 +76,18 @@ Setup installs over the old version in place; it does not uninstall it first.
 
 ## The app must not be running
 
-Setup cannot replace files that are in use. Interactively, it shows
-Retry/Cancel for each such file; a silent update fails and rolls back.
+Setup cannot replace files that are in use.
 
-- If the user runs the new setup by hand, they close the app first (or click
-  Retry after closing it).
+- If the user runs the new setup by hand: before changing anything, setup
+  lists the programs that have files of the installation open. The user can
+  let setup ask them to close (as Windows does when shutting down; the app may
+  ask to save work), close them and click Retry, continue anyway, or cancel.
+  A file that is still in use later gets Retry/Cancel.
 - If your app starts the update itself, pass `/WAITPID=<its process ID>` and
   exit. Setup waits up to 60 seconds for that process to end before it
   starts writing.
+- A silent update fails on the first file in use and rolls back, unless it
+  gets `/CLOSEAPPS`: then setup asks the programs to close first.
 - `[UninstallRun]` is for uninstalling only; it does not run on updates.
 
 ## Updating from inside the app
@@ -118,7 +130,8 @@ All-users installations need administrator rights, so the UAC prompt appears
 even with `/S`.
 
 Exit codes: `0` updated, `1` failed (the old version was restored), `2`
-cancelled, `3` not installed (only with `/UPDATE`).
+cancelled, `3` not installed (only with `/UPDATE`), `4` a newer version is
+already installed.
 
 ## Where to keep settings and user data
 

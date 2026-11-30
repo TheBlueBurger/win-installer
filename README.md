@@ -29,8 +29,14 @@ command-line compiler. The installers it produces have:
 - **Silent installs** (`/S /DIR= /LOG= /NORUN`) with meaningful exit codes,
   and support for apps that update themselves (`/UPDATE`, `/WAITPID`).
 - **Rollback** if installation fails or is cancelled, including files an
-  update replaced, and Retry/Cancel when a file is in use. The uninstaller
-  lists the programs that are using the app's files and can close them.
+  update replaced. Before an update and before uninstalling, setup lists the
+  programs that are using the app's files and can close them.
+- **Downgrade protection:** setup asks before it installs an older version
+  over a newer one (silently, it refuses with exit code `4`).
+- **Code signing:** a sign command of your choice signs `uninstall.exe` before
+  it is embedded and then the installer.
+- **Cleanup on uninstall** of files the app created itself, such as logs and
+  caches (`[UninstallDelete]`).
 - **Per-user** (no UAC) or **all-users** (elevated) installs, or let the user
   choose.
 - **Registry entries, file associations and URL protocols**, and adding a
@@ -109,28 +115,64 @@ embedded as a resource, so building installers needs no compiler.
 
 | Tab | Contents |
 |---|---|
-| **Application** | Name, version, publisher, copyright, website, per-user or all-users install, default folder, output file |
-| **Files** | Files and folders to install (supports drag and drop from Explorer) |
-| **Shortcuts** | Start Menu, desktop and Startup shortcuts, optionally offered as checkboxes |
+| **Application** | Name, version, publisher, copyright, website, per-user or all-users install, default folder, output file, minimum Windows version, folders to add to `PATH` |
+| **Files** | Files and folders to install (supports drag and drop from Explorer); "don't replace" and "keep on uninstall" |
+| **Shortcuts** | Start Menu, desktop and Startup shortcuts with working folder and icon, optionally offered as checkboxes |
 | **Run Programs** | Programs to run during install, from the Finish page, or before uninstalling |
-| **Options** | License and information files, setup icon, wizard color, compression, data slicing, uninstaller and Settings > Apps entry |
+| **Components** | Parts the user can choose, such as language packs |
+| **Registry** | Registry keys and values, and what happens to them on uninstall |
+| **File Types** | File extensions and link protocols (`myapp://`) that open with the app |
+| **Cleanup** | Files and folders the app creates itself (logs, caches) that the uninstaller removes too |
+| **Options** | License and information files, setup icon, wizard color, compression, data slicing, hard links, uninstaller and Settings > Apps entry |
 | **Web UI** | Folders with custom HTML installer and uninstaller pages, window sizes, fallback |
 
+Every file, shortcut, program, registry entry and file type has a
+**Condition** field for a `Check:` expression. **Insert...** next to it adds
+the common conditions (Windows version, files, registry values, all users or
+current user, silent install, a component, a missing Visual C++ runtime), and
+SetupBuilder checks the expression when you click OK. The lists show each
+entry's components and condition in an **Only when** column.
+
 Keyboard shortcuts: **Ctrl+N/O/S** (new, open, save), **F9** (build),
-**F5** (test the built installer). Projects are plain-text `.setup` files,
-the same format the command-line compiler reads. Saving from the GUI rewrites
-the file without comments.
+**F5** (test the built installer). The **File** menu lists the last eight
+projects, and dropping a `.setup` file on the window opens it. Projects are
+plain-text `.setup` files, the same format the command-line compiler reads.
+Saving from the GUI rewrites the file without comments.
+
+### Code signing
+
+**Build > Code Signing** sets a command that signs each build, with `$f`
+where the file name goes:
+
+```
+signtool sign /a /fd sha256 /tr http://timestamp.digicert.com /td sha256 $f
+```
+
+SetupBuilder signs `uninstall.exe` before it embeds it in the installer, then
+the finished installer. Signing the installer yourself afterwards cannot reach
+the uninstaller inside it. If the command fails, the build fails and the
+previous installer is kept; **Cancel** also stops a sign command that is
+still running. The command runs through `cmd`, so an output path containing
+`%`, `!` or `^` cannot be signed.
+
+The command is a setting of the person building, stored in
+`HKCU\Software\SetupBuilder`, not part of the project: opening someone
+else's project can never run a command. `SetupBuilderCmd` uses it too, or the
+`SETUPBUILDER_SIGNTOOL` environment variable (for build servers), or
+`/SIGN="..."`.
 
 ### Command line: `SetupBuilderCmd.exe`
 
 ```
-SetupBuilderCmd.exe <project.setup> [/O<output.exe>] [/Q]
+SetupBuilderCmd.exe <project.setup> [/O<output.exe>] [/Q] [/SIGN="command" | /NOSIGN]
 ```
 
 | Option | Meaning |
 |---|---|
 | `/O<file>` | Override `OutputFile` |
 | `/Q` | Quiet: only print warnings and errors |
+| `/SIGN="command"` | Sign with this command (`$f` is the file). Default: `SETUPBUILDER_SIGNTOOL`, else the command set in the GUI, if turned on there |
+| `/NOSIGN` | Do not sign |
 
 Exit codes: `0` success, `1` build error (with the project line number),
 `2` usage error.
@@ -172,12 +214,21 @@ Installers built with SetupBuilder accept:
 | `/UPDATE` | Only update an existing installation. If the app is not installed, setup installs nothing and exits with code `3` |
 | `/ALLUSERS`, `/CURRENTUSER` | Install for all users or only the current user, when the setup lets the user choose (`InstallScope=preferuser` or `preferglobal`) |
 | `/COMPONENTS="a,b"` | Install exactly these [components](docs/project-file.md#components), plus the required ones. Without it, an update keeps the installed components |
+| `/CLOSEAPPS` | Silent installs and uninstalls: ask programs that use the app's files to close, as Windows does when shutting down. Without it, a silent update fails (and is rolled back) on a file in use |
+| `/ALLOWDOWNGRADE` | Install even if a newer version is installed (silent installs otherwise exit with `4`) |
 | `/NATIVEUI` | Use the classic wizard even if a web UI is included (when fallback is allowed) |
 | `/WEBDEVTOOLS` | Enable developer tools (F12) in the web UI |
 | `/?` | Show this help |
 
 Exit codes: `0` success, `1` failed (changes rolled back), `2` cancelled,
-`3` not installed (only with `/UPDATE`).
+`3` not installed (only with `/UPDATE`), `4` a newer version is installed
+(silent installs without `/ALLOWDOWNGRADE`).
+
+Before an update changes anything, setup checks whether programs have files
+of the installation open. Interactively, it lists them and offers to close
+them, to continue, or to cancel. It never closes Explorer, critical
+processes or services. If the Settings > Apps entry shows a newer version
+than the setup's `AppVersion`, setup asks before replacing it.
 
 With `/UPDATE`, the app counts as installed when its Settings > Apps entry
 points to an existing folder, or when the target folder (`/DIR`, or else
@@ -185,7 +236,11 @@ points to an existing folder, or when the target folder (`/DIR`, or else
 `Uninstaller=no` has neither, so `/UPDATE` always exits with `3` there.
 
 `uninstall.exe` (in the install folder, also started from Settings > Apps)
-accepts `/S`, `/LOG=`, `/NATIVEUI` and `/WEBDEVTOOLS`. It exits once the app
+accepts `/S`, `/LOG=`, `/CLOSEAPPS`, `/NATIVEUI` and `/WEBDEVTOOLS`. The
+NSIS-style form `uninstall.exe _?=<install folder>` (for tools that expect it)
+uninstalls in place, without a temporary copy, leaves `uninstall.exe` for the
+caller to delete, and uses NSIS's exit codes: `0` removed, `1` cancelled, `2`
+failed. It exits once the app
 has been removed: `0` removed, `1` failed or some items could not be
 removed, `2` cancelled. Only one setup or uninstaller of an app runs at a
 time; a silent one waits for the other to finish, so an install started right
@@ -271,9 +326,11 @@ tools/                 Helper scripts
 
 - x64 only. The installers run on Windows 10 and 11.
 - The UI text is English only.
-- No built-in code signing. You can sign the output with `signtool`: the
-  payload layout leaves room for an Authenticode signature, but this has not
-  been tested yet.
+- Code signing runs your own sign command (signtool or similar); SetupBuilder
+  does not manage certificates. Signed installers have been tested with a
+  self-signed certificate.
+- The version check compares the numbers at the start of `AppVersion` (up to
+  four, as in `2.6.1`), and only when the app has a Settings > Apps entry.
 - The Settings > Apps entry supports uninstall only (no Modify/Repair).
 - Custom web UIs need the Microsoft Edge WebView2 Runtime. It ships with
   Windows 11 and is present on nearly all Windows 10 PCs. Without it, setup

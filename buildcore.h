@@ -5,6 +5,7 @@
 #include "common.h"
 #include <atomic>
 #include <functional>
+#include <set>
 
 namespace sb {
 
@@ -31,6 +32,7 @@ struct Project {
     std::vector<sp::RunEntry> run, uninstallRun;
     std::vector<sp::RegistryEntry> registry;
     std::vector<sp::AssocEntry> assocs;
+    std::vector<sp::UninstallDeleteEntry> uninstallDelete;
     std::vector<sp::ComponentEntry> components;
 
     std::wstring Dir() const;
@@ -54,6 +56,8 @@ std::wstring DefaultDirName(const Project& p);
 // older PrivilegesRequired=lowest|admin). Empty if the value is invalid.
 std::wstring InstallScope(const Project& p);
 std::wstring OutputPath(const Project& p);
+// Why a Check: expression is invalid, or "" if it is fine (components: lower-case names).
+std::wstring CheckError(const std::wstring& expr, const std::set<std::wstring>& components);
 
 // "{app}\..." paths of every file the project would install (best effort).
 std::vector<std::wstring> ListInstalledFiles(const Project& p, size_t limit = 1000);
@@ -62,7 +66,18 @@ struct BuildCallbacks {
     std::function<void(const std::wstring&)> log;
     std::function<void(ULONGLONG done, ULONGLONG total)> progress;
     const std::atomic<bool>* cancel = nullptr;
+    // Code signing: a command with $f for the file (quoted for you), run for
+    // uninstall.exe before it is embedded and for the finished installer.
+    // Empty: no signing. It is a setting of the person building, never of the
+    // project, so opening someone else's project cannot run commands.
+    std::wstring signTool;
 };
+
+// The sign command configured for this user: the SETUPBUILDER_SIGNTOOL
+// environment variable, else the one saved in SetupBuilder (Build > Code Signing).
+std::wstring ConfiguredSignTool();
+void SaveSignTool(const std::wstring& command, bool enabled);
+std::wstring SavedSignTool(bool* enabled);
 
 struct BuildResult {
     std::wstring output;

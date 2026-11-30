@@ -1,4 +1,4 @@
-SetupBuilder 2.6.1
+SetupBuilder 2.7.0
 ================
 
 SetupBuilder creates single-file Windows installers with a classic setup
@@ -18,14 +18,17 @@ Application tab, add your files on the Files tab, then build.
 
 Command line
 ------------
-  SetupBuilderCmd.exe <project.setup> [/O<output.exe>] [/Q]
+  SetupBuilderCmd.exe <project.setup> [/O<output.exe>] [/Q] [/SIGN="cmd" | /NOSIGN]
 
-Exit code 0 means success, 1 a build error, 2 a usage error.
+Exit code 0 means success, 1 a build error, 2 a usage error. To sign your
+installers, set a sign command under Build > Code Signing (or pass /SIGN=).
 
 Installers you build accept:
   /S  /DIR="path"  /NORUN  /LOG="file"  /WAITPID=pid  /UPDATE
-  /ALLUSERS  /CURRENTUSER  /COMPONENTS="a,b"  /NATIVEUI  /WEBDEVTOOLS  /?
-Exit codes: 0 success, 1 failed, 2 cancelled, 3 not installed (/UPDATE).
+  /ALLUSERS  /CURRENTUSER  /COMPONENTS="a,b"  /CLOSEAPPS  /ALLOWDOWNGRADE
+  /NATIVEUI  /WEBDEVTOOLS  /?
+Exit codes: 0 success, 1 failed, 2 cancelled, 3 not installed (/UPDATE),
+4 a newer version is installed.
 
 Shipping updates
 ----------------

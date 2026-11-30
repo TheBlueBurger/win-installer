@@ -42,6 +42,8 @@ CustomUIFallback=yes            ; yes: use the classic UI if WebView2 is unavail
   CDN, say) runs with the same `window.setup` access as your own, including
   `exec` and `deletePath`, so whoever controls that site controls the setup.
   Messages to setup are accepted only from `https://setup.local/`.
+* `window.setup` exists only in the top-level page, not in frames, and frames
+  can only show pages from the folder (or `about:blank`).
 * Silent installs (`/S`) never show any UI.
 * WebView2 asks for `favicon.ico`, so `/LOG` shows `Web UI: file not found:
   favicon.ico` unless the folder has one. That line is harmless. To avoid it,
@@ -198,7 +200,7 @@ The page confirms with the user, may run any preparation through `exec` /
 | `status` | `{ text }`: "Extracting files...", "Creating shortcuts...", ... |
 | `file` | `{ text }`: the file currently being written |
 | `noreturn` | Programs from `[Run]` are about to run; cancelling is no longer possible |
-| `done` | `{ success, cancelled, error, warnings: [], postInstall: [], installDir }`. `postInstall` lists the ids of the finish-page programs still offered (see `setup.info.postInstall`) |
+| `done` | `{ success, cancelled, error, warnings: [], postInstall: [], installDir }`. `postInstall` lists the ids of the finish-page programs still offered (see `setup.info.postInstall`). On an update, `install()` first shows a native dialog over the page if programs are using the app's files; choosing Cancel there ends with `cancelled: true` before any file was written |
 | `closerequest` | The user clicked the window's close button: `{ installing, done }` |
 
 Default behaviour when the page does **not** subscribe:

@@ -103,7 +103,18 @@ so an Authenticode signature on the `.exe` also vouches for slice files, which
 it does not cover itself: a chunk whose SHA-256 does not match stops the
 installation. The stub finds the footer at the end of its own file. If the file is
 Authenticode-signed, it finds the footer just before the certificate table,
-using the PE security directory.
+using the PE security directory. The builder pads the chunk table to a
+multiple of 8 bytes, so the file already ends where a certificate table may
+start and signing adds no padding after the footer.
+
+With a sign command (see the README, "Code signing"), the builder signs the
+uninstaller's temporary file after writing its resources and before reading
+it into the `UNINST` resource, then the finished installer while it is still
+the `.tmp` file. The command runs through `cmd /c` with `$f` replaced by the
+quoted path; its output goes to the build log, and a non-zero exit code fails
+the build before the old installer is replaced. The command comes from
+`/SIGN=`, `SETUPBUILDER_SIGNTOOL` or `HKCU\Software\SetupBuilder`, never from
+the project.
 
 Windows refuses to start an `.exe` of 4 GiB or more. If the data would push
 the installer past that limit (with 16 MiB to spare), the builder moves the
@@ -138,8 +149,20 @@ links as they were.
 
 ## Installation (`DoInstall`)
 
+Before this, at startup, `CheckDowngrade` compares `AppVersion` with the
+`DisplayVersion` of the Settings > Apps entry. For an older version it asks
+(interactive) or exits with code 4 (silent, without `/ALLOWDOWNGRADE`).
+
 1. Create the install folder. Delete `_setup_backup.<pid>` folders left by
-   setups that are no longer running.
+   setups that are no longer running. On an update, ask the Restart Manager
+   which programs have files of the existing installation open (the `F`
+   records of `uninstall.dat` inside the install folder) and offer to close
+   them, as the uninstaller does (`CheckInstallFilesInUse`). Cancel returns
+   before any file is written; folders created so far are rolled back, but
+   an all-users install folder that was already secured
+   (`PrepareAdminDir`) stays so. Silent runs go on, closing them first with
+   `/CLOSEAPPS`. Only programs in setup's own session are closed, never
+   Explorer, critical processes or services.
 2. Read and verify chunks (SHA-256), decompress them, and feed a streaming
    tar extractor. With LZMA2, each verification block is checked before any
    of it reaches the decoder, which streams its output to the extractor. Its
@@ -182,14 +205,36 @@ users can write to, so the stub guards against these:
   with one of those names next to the setup is never loaded. The builders do
   the same.
 - **Temporary folders.** `{tmp}`, the uninstaller's temporary copy and the
-  WebView2 data folder are new folders in `%TEMP%` (`PrivateTempDir`). When
-  elevated, only SYSTEM and Administrators can change them. Setup keeps a
-  handle open on each, without `FILE_SHARE_DELETE`, so the folder cannot be
-  renamed and replaced until setup deletes it.
+  WebView2 data folder are new folders (`PrivateTempDir`). When elevated they
+  go into the Windows temp folder (`TempBase`), where users cannot rename
+  other people's folders, and only SYSTEM and Administrators can change them;
+  otherwise into `%TEMP%`. Setup keeps a handle open on each, without
+  `FILE_SHARE_DELETE`, so the folder cannot be renamed and replaced until
+  setup deletes it. The uninstaller copy's delayed self-delete (`cmd`) is
+  skipped for a path with characters `cmd` would interpret.
+- **Elevated file operations outside the protected install folder**
+  (`PathGuard`, `GuardParent`): before an elevated setup writes, moves or
+  deletes a file in a folder users may be able to change (ProgramData, a
+  file recorded in `uninstall.dat`, the log), it opens every folder from the
+  volume root down without `FILE_SHARE_DELETE` and with real access (a
+  handle that may only read attributes does not take part in sharing). None
+  of them can then be renamed or swapped for a link, and it refuses if one
+  already is a link. New files there are created with `CREATE_NEW`, so a link
+  planted at the name makes it fail instead of being followed.
 - **Deleting folders.** `DeleteTree` removes a junction or symbolic link
-  itself, never what it points to. Leftover WebView2 folders of crashed setups
-  are locked the same way before they are deleted, and when elevated only
-  folders an elevated setup created are deleted.
+  itself, never what it points to; `DeleteTreeNoFollow` also checks every
+  folder through a locked handle. Leftover WebView2 folders of crashed setups
+  are locked before they are deleted, and when elevated only folders an
+  elevated setup created are deleted.
+- **The uninstaller's copy of itself** (`CopySelf`) is made from a handle
+  that locks `uninstall.exe` and is checked to be the running image
+  (`GetMappedFileName`), not by path: a file swapped after the UAC prompt is
+  never copied and run.
+- **Elevated web UIs** ignore the `WEBVIEW2_*` environment variables, and
+  frames may only show setup's own pages.
+- **The setup mutex** of an all-users installation is `Global\` and created
+  with an administrators-only security descriptor; one someone else created
+  first is ignored.
 - **The payload.** The setup reads its payload from the `.exe` on disk, which
   can be swapped while it runs. The builder writes the SHA-256 of the chunk
   table and footer into a block in the stub's data section (`kBindMarker`).
@@ -206,15 +251,29 @@ users can write to, so the stub guards against these:
     protected one.
   - An existing folder with files that users can change is refused, unless it
     holds an installation by an older SetupBuilder (`uninstall.dat`). That
-    folder is taken over from the top down: links and files with several
-    names are deleted, and every other entry gets Administrators as owner and
-    the protected ACL. Its old `uninstall.dat` may have been edited, so only
+    folder is rebuilt (`RebuildOldInstallDir`): renamed aside, replaced by a
+    new protected folder, and its files moved in (folders are created new, so
+    handles opened on the old ones stay with them). Links, files with several
+    names and code files the old `uninstall.dat` does not list are left
+    behind and deleted. Its old `uninstall.dat` may have been edited, so only
     its records for files and folders inside the install folder are kept.
+  - The folders above it (`PrepareParents`) must not be replaceable by users
+    either (`CannotBeReplaced`: no link, no delete or permission rights for
+    users, and no "delete subfolders" on its parent). Missing ones are created
+    protected; an unsafe one that holds only the way to the install folder is
+    locked and protected (`TakeOverParent`), any other is refused. The folder
+    page applies the same rules. Network folders are refused.
   - "Inside the install folder" is decided after resolving `..`
     (`IsInside`).
 - **The uninstaller** only trusts `uninstall.dat` when it runs elevated if
-  users cannot change it or its folder. Otherwise it removes only files and
-  folders inside the install folder, and leaves the registry and PATH alone.
+  users cannot change it, its folder, or any folder above it
+  (`ChainCannotBeReplaced`). Otherwise it removes only files and folders
+  inside the install folder, runs no `[UninstallRun]` program from it, and
+  leaves the registry and PATH alone.
+- **The system PATH** gets a folder (`AddToPath`) only if users cannot change
+  it or any folder above it.
+- **Programs from `{src}`** (the folder setup was started from) are not run
+  elevated unless users cannot change that folder.
 - **Per-user installations** never run elevated. A per-user setup or
   uninstaller started with "Run as administrator" by a UAC administrator
   restarts itself with the desktop shell's token (`DropElevation`).
@@ -280,7 +339,7 @@ The uninstaller cannot delete itself while it is running, so it works in two
 stages:
 
 1. `uninstall.exe` (in the install folder) asks for confirmation, unless a web
-   UI will do that. It then copies itself to a private folder in `%TEMP%`
+   UI will do that. It then copies itself (`CopySelf`) to a private folder (see `PrivateTempDir`)
    (`uninst-<pid>-<n>\uninstall.exe`) and starts the copy with
    `/UNINSTALLDIR=… /WAITPID=… /RESULT=…`. `/RESULT` is the inherited write
    end of a pipe, the only handle the copy inherits. Stage 1 then waits on the
@@ -298,10 +357,18 @@ stages:
    call `uninstall()` again). It then runs `[UninstallRun]`, and if that ran
    anything, checks again without offering Cancel. It then deletes the
    files (a file that still cannot be deleted gets Retry / Skip / Skip all),
-   then the folders deepest first, then the registry key. The key is deleted
+   then the `[UninstallDelete]` entries (`DeleteExtras`). Their paths are
+   checked again with `UninstallDeleteError`. Every folder from the constant's
+   folder down to the target is opened and held without `FILE_SHARE_DELETE`
+   (`LockedDir`), so it cannot be swapped for a link meanwhile, and the entry
+   is skipped if any of them is a link or junction. Inside a deleted tree,
+   links are removed without being followed (`DeleteTreeNoFollow`). An
+   all-users uninstall skips per-user constants. Then the folders are removed
+   deepest first, then the registry key. The key is deleted
    only if its `UninstallString` still points at this installation. It leaves
    out stage 1's `uninstall.exe`, which is still running. Silent uninstalls
-   never ask: they log the programs and leave the files in use behind.
+   never ask: they log the programs and leave the files in use behind
+   (with `/CLOSEAPPS`, after asking the programs to close).
 3. It writes the result to the pipe and waits for stage 1 to exit. Then it
    deletes `uninstall.exe`, retrying for a few seconds, and removes the folders
    that are now empty.

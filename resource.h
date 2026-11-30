@@ -101,6 +101,59 @@
 #define IDC_E_COMPONENTS    1438
 #define IDC_E_COMPMODE      1439
 #define IDC_E_COMPNOTE      1440
+#define IDC_E_CHECK         1441
+#define IDC_E_CHECK_INSERT  1442
+#define IDC_E_KEEPEXISTING  1443
+#define IDC_E_NEVERUNINST   1444
+#define IDC_E_ICON          1445
+#define IDC_E_ASORIGINAL    1446
+// Registry editor
+#define IDC_E_ROOT          1450
+#define IDC_E_SUBKEY        1451
+#define IDC_E_VALTYPE       1452
+#define IDC_E_VALNAME       1453
+#define IDC_E_VALDATA       1454
+#define IDC_E_DELVALUE      1455
+#define IDC_E_DELKEYEMPTY   1456
+#define IDC_E_DELKEY        1457
+#define IDC_E_NOREPLACE     1458
+#define IDC_E_DATA_LABEL    1459
+// Association editor
+#define IDC_E_KIND          1460
+#define IDC_E_KEY           1461
+#define IDC_E_KEY_LABEL     1462
+#define IDC_E_PROGID        1463
+
+// Application page (more)
+#define IDC_MINVERSION      1109
+#define IDC_ADDTOPATH       1110
+// Options page (more)
+#define IDC_HARDLINKS       1218
+
+#define IDD_PAGE_REGISTRY   208
+#define IDD_PAGE_ASSOCS     209
+#define IDD_EDIT_REGISTRY   214
+#define IDD_EDIT_ASSOC      215
+
+// Condition "Insert" menu
+#define ID_COND_FIRST       41000
+
+// [UninstallDelete] page and editor
+#define IDD_PAGE_CLEANUP    216
+#define IDD_EDIT_CLEANUP    217
+#define IDC_E_DELTYPE       1470
+#define IDC_E_DELNAME       1471
+
+// Code signing dialog
+#define IDD_SIGNING         218
+#define IDC_SIGN_ENABLE     1480
+#define IDC_SIGN_CMD        1481
+#define IDC_SIGN_NOTE       1482
+#define ID_BUILD_SIGNING    40013
+
+// Recent projects (File menu)
+#define ID_FILE_MRU_FIRST   40100
+#define ID_FILE_MRU_LAST    40107
 
 // Menu commands
 #define ID_FILE_NEW         40001

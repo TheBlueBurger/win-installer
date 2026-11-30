@@ -4,7 +4,7 @@
 [Setup]
 AppId=SetupBuilder
 AppName=SetupBuilder
-AppVersion=2.6.1
+AppVersion=2.7.0
 AppPublisher=TheBlueBurger
 AppCopyright=Copyright (c) 2026 TheBlueBurger
 AppURL=https://github.com/TheBlueBurger/win-installer
@@ -31,7 +31,6 @@ Source: "..\docs\*.md"; DestDir: "{app}\docs"
 Source: "README.txt"; DestDir: "{app}"
 Source: "THIRD-PARTY-NOTICES.txt"; DestDir: "{app}"
 Source: "..\LICENSE"; DestDir: "{app}"
-Source: "tools\*.cmd"; DestDir: "{app}\tools"
 ; Example projects (installed per user, so they can be built in place)
 Source: "..\example\*.setup"; DestDir: "{app}\Examples"
 Source: "..\example\LICENSE.txt"; DestDir: "{app}\Examples"
@@ -43,10 +42,14 @@ Source: "..\example\uninstallui\*"; DestDir: "{app}\Examples\uninstallui"; Flags
 Name: "SetupBuilder"; Location: startmenu; Target: "{app}\SetupBuilder.exe"
 Name: "SetupBuilder"; Location: desktop; Target: "{app}\SetupBuilder.exe"; Flags: optional unchecked
 
+; Optional, offered on the Additional tasks page (ui\app.js) or the Select Components page (classic UI).
+[Components]
+Name: "associate"; Description: "Open .setup project files with SetupBuilder"
+
+; ProgId kept from the associate.cmd that installers before 2.7.0 ran, so updates take that registration over.
+[Associations]
+Extension: ".setup"; Description: "SetupBuilder Project"; Target: "{app}\SetupBuilder.exe"; ProgId: "SetupBuilder.Project"; Components: associate
+
 [Run]
-Filename: "{app}\tools\associate.cmd"; Description: "Open .setup project files with SetupBuilder"; Flags: postinstall hidewindow
 Filename: "{app}\SetupBuilder.exe"; Parameters: """{app}\Examples\CounterWeb.setup"""; Description: "Launch SetupBuilder with an example project"; Flags: postinstall nowait
 Filename: "{app}\README.txt"; Description: "View the README"; Flags: postinstall unchecked
-
-[UninstallRun]
-Filename: "{app}\tools\unassociate.cmd"; Flags: hidewindow
