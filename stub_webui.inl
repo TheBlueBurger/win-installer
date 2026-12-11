@@ -304,7 +304,7 @@ static std::wstring InfoJson() {
     };
     wchar_t color[8];
     swprintf_s(color, L"#%02X%02X%02X", GetRValue(g.wizColor), GetGValue(g.wizColor), GetBValue(g.wizColor));
-    kv(L"apiVersion", L"2");
+    kv(L"apiVersion", L"3");  // 3: info.installed, done.canRetry
     kv(L"mode", gw.uninstallMode ? L"\"uninstall\"" : L"\"install\"");
     kv(L"appName", JStr(g.appName));
     kv(L"appVersion", JStr(g.appVersion));
@@ -312,6 +312,20 @@ static std::wstring InfoJson() {
     kv(L"url", JStr(cfg.Get(L"AppURL")));
     kv(L"installDir", JStr(g.installDir));
     kv(L"defaultDir", JStr(ExpandConstants(cfg.Get(L"DefaultDirName"))));
+    // The existing installation (from its Settings > Apps entry), so a page can
+    // say "Update" or "Reinstall". "relation" compares the leading version numbers.
+    if (!gw.uninstallMode && !g.prevDir.empty()) {
+        DWORD have[4], mine[4];
+        std::wstring rel = L"null";
+        if (LeadingVersion(g.prevVersion, have) && LeadingVersion(g.appVersion, mine)) {
+            int c = CompareVersion(mine, have);
+            rel = c > 0 ? L"\"upgrade\"" : c < 0 ? L"\"downgrade\"" : L"\"same\"";
+        }
+        kv(L"installed", L"{\"dir\":" + JStr(g.prevDir) + L",\"version\":" +
+                             (g.prevVersion.empty() ? L"null" : JStr(g.prevVersion)) + L",\"relation\":" + rel + L"}");
+    } else {
+        kv(L"installed", L"null");
+    }
     kv(L"requiredBytes", std::to_wstring(g.requiredBytes));
     kv(L"requiredText", JStr(FormatSize(g.requiredBytes)));
     kv(L"allowChangeDir", JBool(cfg.GetBool(L"AllowChangeDir", true)));
@@ -741,7 +755,8 @@ static void HandleWebCommand(WebCmd& c) {
                         L",\"requiredBytes\":" + std::to_wstring(g.requiredBytes) + L"}");
     } else if (cmd == L"uninstall") {
         if (!gw.uninstallMode) return WebFail(c, L"uninstall() is only available in the uninstaller.");
-        if (g.installing || gw.done) return WebFail(c, L"Uninstall has already started.");
+        if (g.installing || gw.done)  // resolves, like every other failure of uninstall()
+            return WebReply(c, L"{\"ok\":false,\"error\":" + JStr(L"Uninstall has already started.") + L"}");
         g.installing = true;
         HANDLE t = CreateThread(nullptr, 0, UninstallThread, nullptr, 0, nullptr);
         if (!t) {
@@ -960,7 +975,8 @@ static void HandleWebCommand(WebCmd& c) {
         WebReply(c, L"{\"ok\":true,\"existed\":" + JBool(existed) + L"}");
     } else if (cmd == L"install") {
         if (gw.uninstallMode) return WebFail(c, L"install() is not available in the uninstaller.");
-        if (g.installing || gw.done) return WebFail(c, L"Setup has already started.");
+        if (g.installing || gw.done)  // resolves, like every other failure of install()
+            return WebReply(c, L"{\"ok\":false,\"error\":" + JStr(g.installing ? L"Setup is already installing." : L"Setup has already finished.") + L"}");
         std::wstring path = cfg.GetBool(L"AllowChangeDir", true) ? c.args[L"dir"].Text(g.installDir) : g.installDir;
         DirCheck d = CheckDir(path);
         if (!d.ok) return WebReply(c, L"{\"ok\":false,\"error\":" + JStr(d.error) + L"}");
@@ -1355,18 +1371,22 @@ static LRESULT CALLBACK WebWndProc(HWND h, UINT msg, WPARAM wp, LPARAM lp) {
             offered += (offered.size() > 1 ? L"," : L"") + std::to_wstring(i);
         }
         offered += L"]";
+        // Cancelled before anything changed (in the files-in-use dialog): the page
+        // may call install() or uninstall() again. (A cancelled uninstall removes
+        // nothing, as it asks only before it starts.)
+        bool canRetry = gw.cancelled && (gw.uninstallMode || g_st.untouched);
         std::wstring error = g.success || gw.cancelled ? L""
                            : gw.uninstallMode ? L"Some items could not be removed. You can delete them manually."
                                               : g_st.error;
         WebEvent(L"done", L"{\"success\":" + JBool(g.success) + L",\"cancelled\":" + JBool(gw.cancelled) +
+                              L",\"canRetry\":" + JBool(canRetry && !gw.closePending) +
                               L",\"error\":" + JStr(error) +
                               L",\"warnings\":" + list(gw.uninstallMode ? std::vector<std::wstring>() : g_st.warnings) +
                               L",\"failed\":" + list(gw.uninstallMode ? g_uninstFailed : std::vector<std::wstring>()) +
                               L",\"postInstall\":" + offered +
                               L",\"installDir\":" + JStr(g.installDir) + L"}");
         if (gw.cancelled && gw.closePending) DestroyWindow(h);
-        // A cancelled uninstall removed nothing (files in use): uninstall() may be called again.
-        if (gw.cancelled && gw.uninstallMode) gw.done = false;
+        if (canRetry) gw.done = false;
         return 0;
     }
     case WM_CLOSE:

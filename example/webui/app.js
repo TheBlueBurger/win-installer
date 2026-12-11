@@ -126,12 +126,13 @@ const pages = {
 
   ready: () => {
     const items = [['Install location', state.dir]];
+    if (info.installed && info.installed.version) items.unshift(['Installed version', info.installed.version]);
     const chosen = info.tasks.filter((t) => state.tasks.has(t.id)).map((t) => t.text);
     if (chosen.length) items.push(['Additional tasks', chosen.join('\n')]);
     items.push(['Disk space required', info.requiredText]);
     return [
-      h2('Ready to install'),
-      p('Click Install to begin, or Back to review your settings.', 'muted'),
+      h2(installVerb === 'Update' ? 'Ready to update' : 'Ready to install'),
+      p(`Click ${installVerb} to begin, or Back to review your settings.`, 'muted'),
       el('ul', { class: 'summary' }, ...items.map(([label, value]) =>
         el('li', {}, el('span', { class: 'label', textContent: label }), el('span', { class: 'value', textContent: value })))),
     ];
@@ -157,6 +158,10 @@ const pages = {
     return out;
   },
 };
+
+// Over an existing installation the button says Update or Reinstall (setup.info.installed).
+const installVerb = !info.installed ? 'Install'
+  : info.installed.relation === 'upgrade' ? 'Update' : info.installed.relation === 'same' ? 'Reinstall' : 'Install';
 
 // Folder validation as the user types (free space, invalid paths, ...).
 let validateTimer, lastCheck = null;
@@ -196,7 +201,7 @@ function updateFooter() {
   cancel.disabled = state.noReturn;
   next.hidden = id === 'install';
   next.disabled = id === 'license' && !state.accepted;
-  next.textContent = id === 'ready' ? 'Install' : id === 'finish' ? (state.result && state.result.success ? 'Finish' : 'Close') : 'Next';
+  next.textContent = id === 'ready' ? installVerb : id === 'finish' ? (state.result && state.result.success ? 'Finish' : 'Close') : 'Next';
 }
 
 async function goNext() {
@@ -266,6 +271,8 @@ S.on('noreturn', () => { state.noReturn = true; updateFooter(); });
 S.on('done', (d) => {
   state.installing = false;
   state.result = d;
+  // Cancelled in the files-in-use dialog: nothing changed, so let the user try again.
+  if (d.canRetry) { current = steps.findIndex((s) => s.id === 'ready'); return render(); }
   if (d.cancelled) return S.close();
   current = steps.findIndex((s) => s.id === 'finish');
   render();

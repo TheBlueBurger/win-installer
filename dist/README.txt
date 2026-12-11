@@ -1,4 +1,4 @@
-SetupBuilder 2.7.1
+SetupBuilder 2.7.2
 ================
 
 SetupBuilder creates single-file Windows installers with a classic setup

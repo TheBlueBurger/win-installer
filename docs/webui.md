@@ -61,11 +61,12 @@ falls back to the classic wizard, or shows an error if the fallback is disabled.
 
 | Property | Description |
 |---|---|
-| `apiVersion` | `2` |
+| `apiVersion` | `3` (2.7.2 and later; `2` before, without `installed` and `canRetry`) |
 | `mode` | `"install"` or `"uninstall"` |
 | `appName`, `appVersion`, `publisher`, `url` | From the project |
 | `installDir` | Suggested folder: `/DIR=`, else the previous installation's folder, else `defaultDir` |
 | `defaultDir` | `DefaultDirName` with constants expanded |
+| `installed` | The existing installation, from its Settings > Apps entry: `{ dir, version, relation }`, or `null` when the app is not installed (and always in the uninstaller). `version` is the installed `AppVersion` (`null` if unknown); `relation` is `"upgrade"`, `"same"` or `"downgrade"` for this setup's version compared with it (leading numbers only, so `2.1 beta` counts as `2.1`), or `null` if either version has no numbers. Use it to label the button "Update", "Reinstall" or "Install older version" |
 | `allowChangeDir` | `false` if the user may not choose a folder |
 | `requiredBytes`, `requiredText` | Disk space needed, e.g. `"118 KB"` |
 | `license`, `info` | `null` or `{ format: "text" \| "rtf", text, rtf? }`. `text` is always plain text; `rtf` holds the original RTF |
@@ -86,11 +87,11 @@ falls back to the classic wizard, or shows an error if the fallback is disabled.
 |---|---|
 | `setup.validateDir(path)` | `{ ok, dir, error, existsNonEmpty, freeBytes, freeText, requiredBytes }`. `dir` is the normalised path; `existsNonEmpty` means the folder already has files (ask before using it) |
 | `setup.browseForFolder(currentPath)` | Chosen folder (with the product folder name appended) or `null` |
-| `setup.install({ dir, tasks, components })` | Starts installing. `tasks` is an array of task ids to perform, `components` an array of component names to install; the `fixed` components are always added (omit either for the defaults). Resolves `{ ok: true, dir }` or `{ ok: false, error }` |
+| `setup.install({ dir, tasks, components })` | Starts installing. `tasks` is an array of task ids to perform, `components` an array of component names to install; the `fixed` components are always added (omit either for the defaults). Resolves `{ ok: true, dir }` or `{ ok: false, error }`, also while installing or after it finished. If the user cancels in the files-in-use dialog, the `done` event has `canRetry: true` and `install()` may be called again |
 | `setup.cancel()` | During installation: requests cancellation and rollback. Resolves `{ cancelling }` (`false` once past the point of no return) |
 | `setup.finish({ run })` | After installation: runs the post-install programs whose ids are in `run` (omit for the defaults), then closes setup |
 | `setup.close()` | Closes setup (rejects while installing; call `cancel()` first) |
-| `setup.uninstall()` | Uninstaller only: runs `[UninstallRun]`, removes the installed files, shortcuts, folders and the Settings > Apps entry. Progress events follow; resolves `{ ok }` once started |
+| `setup.uninstall()` | Uninstaller only: runs `[UninstallRun]`, removes the installed files, shortcuts, folders and the Settings > Apps entry. Progress events follow; resolves `{ ok: true }` once started, or `{ ok: false, error }` (for example while it is already running) |
 | `setup.openUrl(url)` | Opens an `http(s):` or `mailto:` link in the default browser |
 | `setup.log(message)` | Writes a line to the `/LOG` file |
 | `setup.on(event, fn)` | Subscribes to an event; returns an unsubscribe function |
@@ -182,7 +183,7 @@ The page confirms with the user, may run any preparation through `exec` /
 * If programs are using the app's files, `uninstall()` first shows a native
   dialog that lists them, over the page. If the user cancels there, nothing
   has been changed (not even `[UninstallRun]` has run): `done` comes with
-  `cancelled: true`, and the page may call `uninstall()` again (the example
+  `cancelled: true` and `canRetry: true`, and the page may call `uninstall()` again (the example
   goes back to its confirm step). A page made for SetupBuilder 2.5 that does
   not check `cancelled` shows its failure page with an empty `error`.
 * Anything the page itself removes (user data, say) is best removed after
@@ -200,7 +201,7 @@ The page confirms with the user, may run any preparation through `exec` /
 | `status` | `{ text }`: "Extracting files...", "Creating shortcuts...", ... |
 | `file` | `{ text }`: the file currently being written |
 | `noreturn` | Programs from `[Run]` are about to run; cancelling is no longer possible |
-| `done` | `{ success, cancelled, error, warnings: [], postInstall: [], installDir }`. `postInstall` lists the ids of the finish-page programs still offered (see `setup.info.postInstall`). On an update, `install()` first shows a native dialog over the page if programs are using the app's files; choosing Cancel there ends with `cancelled: true` before any file was written |
+| `done` | `{ success, cancelled, canRetry, error, warnings: [], postInstall: [], installDir }`. `postInstall` lists the ids of the finish-page programs still offered (see `setup.info.postInstall`). On an update, `install()` first shows a native dialog over the page if programs are using the app's files; choosing Cancel there ends with `cancelled: true` and `canRetry: true` before any file was written, and the page may call `install()` again (go back to the page with the Install button). After a cancel during installation (`canRetry: false`) the changes have been rolled back and the page should offer only to close |
 | `closerequest` | The user clicked the window's close button: `{ installing, done }` |
 
 Default behaviour when the page does **not** subscribe:

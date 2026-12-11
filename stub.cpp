@@ -89,6 +89,7 @@ static Config cfg;
 struct InstallState {
     std::wstring dir;
     std::vector<bool> shortcutSelected;
+    bool untouched = false;  // cancelled before any file was written, so install() may be called again
     std::vector<std::wstring> createdFiles, createdDirs;  // for rollback
     std::vector<std::wstring> installedFiles;              // for uninstall.dat
     std::set<std::wstring> uninstallDirs;                  // for uninstall.dat
@@ -131,6 +132,7 @@ static struct {
     std::wstring installDir, appName, appVersion, exePath, exeDir;
     std::wstring tmpDir;  // {tmp}: private temporary folder, created on first use, deleted at exit
     std::wstring prevDir;  // where the app is installed now (Settings > Apps entry), if it is
+    std::wstring prevVersion;  // its DisplayVersion there (may be empty)
     std::vector<char> runOffered;  // [Run] postinstall entries offered after installing (Components + Check:)
     ULONGLONG requiredBytes = 0, payloadBytes = 0;  // requiredBytes: for the selected components
     std::map<std::wstring, bool> compSel;  // [Components] name -> selected
@@ -2591,7 +2593,10 @@ static int DoInstall(InstallState& st) {
     }
     AddUninstallDirs(st, st.dir);
     RemoveStaleBackups(st.dir);
-    if (!CheckInstallFilesInUse(st)) return RESULT_CANCELLED;
+    if (!CheckInstallFilesInUse(st)) {
+        st.untouched = true;  // the rollback only removes the folders created above
+        return RESULT_CANCELLED;
+    }
 
     int r = ExtractPayload(st);
     if (r != RESULT_OK) return r;
@@ -4228,17 +4233,6 @@ static int DropElevation(const Args& a, const std::wstring& extra) {
     return (int)code;
 }
 
-// "2.6.1", "v2.6", "2.6.1 beta 3" -> the leading version numbers.
-static bool LeadingVersion(std::wstring s, DWORD v[4]) {
-    s = Trim(s);
-    if (!s.empty() && (s[0] == L'v' || s[0] == L'V')) s.erase(0, 1);
-    size_t n = 0;
-    while (n < s.size() && (iswdigit(s[n]) || s[n] == L'.')) ++n;
-    s.resize(n);
-    while (!s.empty() && s.back() == L'.') s.pop_back();
-    return ParseVersion(s, v);
-}
-
 static bool InstalledIn(HKEY root);
 
 // Installing an older version over a newer one: asks first, or (silent) fails
@@ -4826,6 +4820,7 @@ int WINAPI wWinMain(HINSTANCE inst, HINSTANCE, PWSTR, int show) {
             if (!IsDir(prev)) prev.clear();
         }
         g.prevDir = prev;
+        if (!prev.empty()) g.prevVersion = Trim(ReadRegString(UninstallRoot(), UninstallSubkey(), L"DisplayVersion"));
         g.installDir = a.dir;
         if (g.installDir.empty() && !prev.empty()) {  // upgrade: reuse the previous install folder
             g.installDir = prev;

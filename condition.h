@@ -197,4 +197,15 @@ inline int CompareVersion(const DWORD a[4], const DWORD b[4]) {
     return 0;
 }
 
+// "2.6.1", "v2.6", "2.6.1 beta 3" -> the leading version numbers.
+inline bool LeadingVersion(std::wstring s, DWORD v[4]) {
+    s = Trim(s);
+    if (!s.empty() && (s[0] == L'v' || s[0] == L'V')) s.erase(0, 1);
+    size_t n = 0;
+    while (n < s.size() && (iswdigit(s[n]) || s[n] == L'.')) ++n;
+    s.resize(n);
+    while (!s.empty() && s.back() == L'.') s.pop_back();
+    return ParseVersion(s, v);
+}
+
 }  // namespace sp

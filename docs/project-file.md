@@ -444,7 +444,9 @@ Available in `DefaultDirName`, `[Shortcuts]`, `[Run]`, `[UninstallRun]`, `[Unins
 
 ## Complete example
 
-See [`example/Counter.setup`](../example/Counter.setup) (classic wizard,
-annotated) and [`example/CounterWeb.setup`](../example/CounterWeb.setup)
-(web UI installer and uninstaller), and SetupBuilder's own installer in
-[`dist/SetupBuilder.setup`](../dist/SetupBuilder.setup).
+See `Counter.setup` (classic wizard, annotated) and `CounterWeb.setup` (web
+UI installer and uninstaller) in the `Examples` folder next to SetupBuilder.exe,
+or in [`example/`](https://github.com/TheBlueBurger/win-installer/tree/main/example)
+in the source repository. SetupBuilder's own installer is
+[`dist/SetupBuilder.setup`](https://github.com/TheBlueBurger/win-installer/blob/main/dist/SetupBuilder.setup)
+in the repository.
