@@ -14,11 +14,11 @@ AppId=com.example.myapp
 ; With a license (.txt or .rtf), the first page has a link that shows it.
 ;LicenseFile=..\LICENSE
 
-; The page asks "only for me" or "for everyone". Not {autopf}\My App: Tauri's
-; MSI uses that folder, and its copy is removed only once the new one is there.
+; The page asks "only for me" or "for everyone", and uses the folder of a copy
+; that Tauri's installers made, if there is one.
 InstallScope=preferuser
 CustomUIAsksScope=yes
-DefaultDirName={autopf}\Example\My App
+DefaultDirName={autopf}\My App
 MinVersion=10.0
 OutputFile=Output\MyAppSetup.exe
 WizardColor=#3B6FE0

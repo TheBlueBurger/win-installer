@@ -2161,7 +2161,7 @@ static INT_PTR CALLBACK MainProc(HWND h, UINT msg, WPARAM wp, LPARAM lp) {
             break;
         }
         case ID_HELP_ABOUT:
-            MessageBoxW(h, L"SetupBuilder 2.8.0\n\nBuilds Windows installers with a classic setup wizard, LZMS or LZMA2 "
+            MessageBoxW(h, L"SetupBuilder 2.8.1\n\nBuilds Windows installers with a classic setup wizard, LZMS or LZMA2 "
                            L"compression, shortcuts, post-install programs, an uninstaller and an entry in "
                            L"Settings > Apps.\n\nCommand-line compiler: SetupBuilderCmd.exe <project.setup>",
                         L"About SetupBuilder", MB_OK | MB_ICONINFORMATION);

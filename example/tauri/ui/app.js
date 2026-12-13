@@ -6,6 +6,7 @@
 const APP = {
   exe: 'myapp.exe',
   identifier: 'com.example.myapp',  // tauri.conf.json: the app's data folders have this name
+  programFiles: '{pf}\\My App',     // DefaultDirName, for everyone
   // How Tauri's own installers registered the app (look in Settings > Apps):
   // the product name, and the publisher (by default the identifier's second part).
   oldName: 'My App',
@@ -63,33 +64,51 @@ async function appIsOpen() {
 }
 
 // ---- copies that Tauri's own installers made ---------------------------------------------------
-// They know nothing about this setup. Its copy goes in first, then theirs is
-// uninstalled. The app's data is in other folders and stays.
+// They know nothing about this setup, so it takes their copy over, in the same
+// folder. The app's data is in other folders and stays.
+//   setup.exe (NSIS): the new files replace the old ones (setup puts those back if
+//              that fails), then only its entry in Settings > Apps has to go.
+//   MSI:       Windows Installer keeps track of it, so it must be uninstalled, and
+//              that deletes the program: it goes first, then the new copy comes.
+// A copy in another folder than the new one is uninstalled afterwards.
+const path = (p) => (p || '').replace(/\\+$/, '').toLowerCase();
+const takesOver = (o) => !!o.dir && path(o.dir) === path(inst.dir);
 async function findOld() {
   const read = async (root, key) => {
     const get = async (value) => {
       const r = await S.getRegistryValue({ root, key, name: value });
       return r.ok && r.exists && typeof r.data === 'string' ? r.data.trim() : '';
     };
-    return { name: await get('DisplayName'), publisher: await get('Publisher'), version: await get('DisplayVersion'), uninstall: await get('UninstallString') };
+    return { name: await get('DisplayName'), publisher: await get('Publisher'), version: await get('DisplayVersion'), uninstall: await get('UninstallString'),
+             dir: (await get('InstallLocation')).replace(/"/g, '') };
   };
   const ours = (x) => x.name === APP.oldName && x.publisher === APP.oldPublisher;
   const found = [];
 
   // setup.exe (NSIS), installed for the current user
   const nsis = await read('HKCU', `${ARP}\\${APP.oldName}`);
-  if (ours(nsis) && nsis.uninstall) found.push({ kind: 'nsis', version: nsis.version, program: nsis.uninstall.replace(/^"([^"]*)".*$/, '$1') });
+  if (ours(nsis) && nsis.uninstall) found.push({ kind: 'nsis', version: nsis.version, dir: nsis.dir, program: nsis.uninstall.replace(/^"([^"]*)".*$/, '$1') });
 
   // MSI, installed for everyone. Its key is the product code, different in every version.
   const q = await S.exec({ file: '{sys}\\reg.exe', args: `query HKLM\\${ARP} /s /f "${APP.oldName}" /d /e /reg:64`, capture: true, timeout: 15000 });
   for (const code of new Set((q.output || '').match(/\{[0-9A-F]{8}(?:-[0-9A-F]{4}){3}-[0-9A-F]{12}\}/gi) || [])) {
     const msi = await read('HKLM', `${ARP}\\${code}`);
-    if (ours(msi) && /msiexec/i.test(msi.uninstall)) found.push({ kind: 'msi', version: msi.version, code });
+    if (ours(msi) && /msiexec/i.test(msi.uninstall)) found.push({ kind: 'msi', version: msi.version, dir: msi.dir, code });
   }
   return found;
 }
 
-// Returns an error text, or null.
+// The new copy has replaced a setup.exe copy's files: delete what it registered.
+async function forgetOld() {
+  for (const key of [`${ARP}\\${APP.oldName}`, `Software\\${APP.oldPublisher}\\${APP.oldName}`])
+    await S.exec({ file: '{sys}\\reg.exe', args: `delete "HKCU\\${key}" /f`, capture: true, timeout: 15000 });
+  // Its desktop shortcut still works, but is ours only if it was asked for.
+  if (!inst.tasks.size) await S.deletePath(`{desktop}\\${name}.lnk`).catch(() => {});
+  const r = await S.getRegistryValue({ root: 'HKCU', key: `${ARP}\\${APP.oldName}`, name: 'UninstallString' });
+  return r.exists ? 'Its entry couldn’t be deleted.' : null;
+}
+
+// Uninstalls an old copy. Returns an error text, or null.
 async function removeOld(old) {
   if (old.kind === 'msi') {
     if (!info.elevated) await reveal();  // Windows is about to ask for permission
@@ -98,6 +117,7 @@ async function removeOld(old) {
     const lnk = `${name}.lnk`;
     if (r.ok && info.scope === 'global' && inst.tasks.size && !(await S.pathExists(`{commondesktop}\\${lnk}`)).exists)
       await S.exec({ file: '{sys}\\cmd.exe', args: `/c copy /y "{commonprograms}\\${lnk}" "{commondesktop}\\${lnk}"` });
+    old.restart = r.exitCode === 1641 || r.exitCode === 3010;  // Windows deletes its files at the next start
     return r.ok && [0, 1605, 1614, 1641, 3010].includes(r.exitCode) ? null : 'Windows didn’t get permission to remove it.';
   }
   // asUser: users can change that folder, so its uninstaller never gets administrator rights.
@@ -114,18 +134,33 @@ async function removeOld(old) {
 // =============================================================================================
 const inst = {
   scope: info.scope,  // 'user' or 'global'
+  dir: info.installDir,
+  dirs: { user: info.installDir, global: info.installDir },
   tasks: new Set(info.tasks.filter((t) => t.checked).map((t) => t.id)),
   old: [],
   auto: false,        // /S or /P: goes through by itself
   busy: false, copying: false, noReturn: false,
   steps: [], note: '',
+  after: [],          // old copies to deal with once the new one is in
+  oldGone: false,     // the MSI had to go first, so there is no way back
 };
 let bar;
+
+// The folders to use: where the old copy for the same people is.
+async function planFolders() {
+  if (info.installed || path(info.installDir) !== path(info.defaultDir)) return;  // updates stay, and /DIR= decides
+  const pf = await S.expand('{pf}');
+  const nsis = inst.old.find((o) => o.kind === 'nsis' && o.dir), msi = inst.old.find((o) => o.kind === 'msi' && o.dir);
+  // For everyone only in Program Files: setup refuses folders that others can change.
+  if (info.scope === 'global' || info.canSwitchScope) inst.dirs.global = msi && path(msi.dir).startsWith(path(pf) + '\\') ? msi.dir : await S.expand(APP.programFiles);
+  if (info.scope !== 'global' && nsis) inst.dirs.user = nsis.dir;
+}
+const setScope = (scope) => { inst.scope = scope; inst.dir = inst.dirs[scope]; };
 
 function welcome() {
   const have = info.installed ? info.installed.version : inst.old[0] && inst.old[0].version;
   const choice = (scope, title, text) => el('label', {},
-    el('input', { type: 'radio', name: 'scope', checked: inst.scope === scope, onchange: () => { inst.scope = scope; } }),
+    el('input', { type: 'radio', name: 'scope', checked: inst.scope === scope, onchange: () => setScope(scope) }),
     el('b', { textContent: title }), el('small', { textContent: text }));
   show(
     el('h1', { textContent: !have ? `Install ${name}` : have === info.appVersion ? `Set up ${name} again` : `Update ${name} to ${info.appVersion}` }),
@@ -161,8 +196,8 @@ function drawSteps() {
   }));
 }
 const beat = () => sleep(visible ? 400 : 0);  // long enough to read
-async function step(i, state, why) {
-  Object.assign(inst.steps[i], { state, why, fresh: true });
+async function step(id, state, why) {
+  Object.assign(inst.steps.find((s) => s.id === id), { state, why, fresh: true });
   document.querySelector('.steps')?.replaceWith(drawSteps());
   await beat();
 }
@@ -183,44 +218,67 @@ async function startInstall() {
   if (inst.scope === 'global' && info.scope !== 'global') {
     await reveal();
     show(el('h1', { textContent: 'Waiting for permission' }), el('p', { textContent: `Choose Yes when Windows asks, to install ${name} for everyone.` }), el('progress'));
-    const r = await S.switchScope('global', { tasks: [...inst.tasks], auto: inst.auto, old: inst.old.filter((o) => o.kind === 'nsis') });
+    const r = await S.switchScope('global', { dir: inst.dir, tasks: [...inst.tasks], auto: inst.auto, old: inst.old.filter((o) => o.kind === 'nsis') });
     inst.note = r.declined ? `Nothing has changed. Without permission, ${name} can only be installed for you.` : `Setup couldn’t continue: ${r.error}`;
     return back();
   }
 
-  inst.steps = [{ text: `Copy ${name} to this computer`, state: 'now' }, { text: 'Add it to the Start menu' }];
-  if (inst.old.length) inst.steps.push({ text: 'Remove the old copy' });
+  // Before an MSI goes, be sure that the new copy fits.
+  const check = await S.validateDir(inst.dir);
+  if (!check.ok || (check.freeBytes && check.freeBytes < check.requiredBytes * 2)) {
+    inst.note = check.error || 'There isn’t enough free space on this drive.';
+    return back();
+  }
+
+  const first = inst.old.filter((o) => o.kind === 'msi' && takesOver(o));
+  inst.after = inst.old.filter((o) => !first.includes(o));
+  inst.steps = [first.length && { id: 'first', text: 'Remove the old version' },
+    { id: 'copy', text: `Copy ${name} to this computer` }, { id: 'menu', text: 'Add it to the Start menu' },
+    inst.after.length && { id: 'after', text: inst.after.every(takesOver) ? 'Tidy up after the old version' : 'Remove the old version' }].filter(Boolean);
+  inst.steps[0].state = 'now';
   bar = el('progress');
   show(el('h1', { textContent: `Installing ${name}` }), drawSteps(), bar);
+
+  for (const o of first) {
+    const why = await removeOld(o);
+    if (why) { inst.note = `${why} Nothing has changed.`; return back(); }
+    inst.oldGone = true;
+    inst.old = inst.old.filter((x) => x !== o);
+    // Its files are still in use and go at the next start, which would hit a new program there.
+    if (o.restart) inst.dir += ' (new)';
+  }
+  if (first.length) { await step('first', 'ok'); await step('copy', 'now'); }
+
   inst.copying = true;
-  const r = await S.install({ dir: info.installDir, tasks: [...inst.tasks] });
+  const r = await S.install({ dir: inst.dir, tasks: [...inst.tasks] });
   if (r.ok) return;  // goes on in installDone
   inst.copying = false;
-  if (!visible) return S.close({ exitCode: 1 });
+  if (!visible && !inst.oldGone) return S.close({ exitCode: 1 });
   inst.note = r.error;
   back();
 }
-
 async function installDone(d) {
   inst.copying = false;
   if (d.canRetry) { inst.busy = false; return welcome(); }  // cancelled because files are in use: nothing changed
   if (d.cancelled) return S.close();
   if (!d.success) {
-    if (!visible) return S.close({ exitCode: 1 });
-    Object.assign(inst.steps[0], { state: 'bad', why: d.error, fresh: true });
+    if (!visible && !inst.oldGone) return S.close({ exitCode: 1 });
+    await reveal();
+    Object.assign(inst.steps.find((s) => s.id === 'copy'), { state: 'bad', why: d.error, fresh: true });
     inst.busy = false;
-    return show(el('h1', { textContent: `${name} wasn’t installed` }), el('p', { textContent: 'Everything setup changed has been put back.' }), drawSteps(),
+    return show(el('h1', { textContent: `${name} wasn’t installed` }),
+      el('p', { textContent: inst.oldGone ? 'The old version is already removed. Your data is safe. Run this setup again.' : 'Everything setup changed has been put back.' }), drawSteps(),
       el('div', { className: 'actions' }, button('Close', () => S.close(), 'primary')));
   }
-  await step(0, 'ok');
-  await step(1, 'ok');
+  await step('copy', 'ok');
+  await step('menu', 'ok');
   let leftBehind = false;
-  if (inst.old.length) {
-    await step(2, 'now');
+  if (inst.after.length) {
+    await step('after', 'now');
     let why = null;
-    for (const o of inst.old) why = (await removeOld(o)) || why;
+    for (const o of inst.after) why = (await (takesOver(o) ? forgetOld() : removeOld(o))) || why;
     leftBehind = !!why;
-    await step(2, why ? 'bad' : 'ok', why && `${why} You can uninstall it in Settings > Apps.`);
+    await step('after', why ? 'bad' : 'ok', why && `${why} You can uninstall it in Settings > Apps.`);
   }
 
   // The [Run] entry that opens the app. setup.finish() waits for its window and gives it the focus.
@@ -242,7 +300,7 @@ async function installer() {
   S.on('closerequest', async () => {
     if ($('ask').open) return;
     if (!inst.busy) return S.close();
-    if (inst.copying && !inst.noReturn && await ask('Stop installing?', 'Setup puts everything back as it was.', 'Stop', 'Keep going') && inst.copying) S.cancel();
+    if (inst.copying && !inst.noReturn && !inst.oldGone && await ask('Stop installing?', 'Setup puts everything back as it was.', 'Stop', 'Keep going') && inst.copying) S.cancel();
   });
 
   inst.old = await findOld();
@@ -251,15 +309,18 @@ async function installer() {
   for (const d of desktops.filter(Boolean))
     if ((await S.pathExists(`${d}\\${name}.lnk`)).exists) info.tasks.filter((t) => t.location === 'desktop').forEach((t) => inst.tasks.add(t.id));
 
+  await planFolders();
+  setScope(inst.scope);
   if (info.state) {  // started by switchScope() with administrator rights: go straight on
     if (!inst.old.some((o) => o.kind === 'nsis')) inst.old.push(...(info.state.old || []));
     inst.tasks = new Set(info.state.tasks || []);
+    if (info.state.dir) inst.dir = info.state.dir;
     inst.auto = !!info.state.auto;
     if (info.unattended !== 'silent' || !inst.auto) await reveal();
     return startInstall();
   }
   // Suggest what the old copy had: the MSI was for everyone.
-  if (info.canSwitchScope) inst.scope = inst.old.some((o) => o.kind === 'msi') ? 'global' : inst.old.length ? 'user' : info.preferredScope;
+  if (info.canSwitchScope) setScope(inst.old.some((o) => o.kind === 'msi') ? 'global' : inst.old.length ? 'user' : info.preferredScope);
   if (!info.unattended) return welcome();
 
   // /S or /P, without or with a progress window

@@ -3855,6 +3855,17 @@ static bool CheckFilesInUse(const std::vector<std::wstring>& files, bool allowCa
         if (e == ERROR_FILE_NOT_FOUND || e == ERROR_PATH_NOT_FOUND) continue;
         check.push_back(f);  // in use, or not writable (read-only): let the Restart Manager look
     }
+    // A program that has just closed (an app that is being updated), or a virus
+    // scanner, can hold a file a moment longer: wait for that before asking.
+    for (int i = 0; i < 15 && !check.empty(); ++i) {
+        Sleep(100);
+        check.erase(std::remove_if(check.begin(), check.end(), [](const std::wstring& f) {
+                        HANDLE h = CreateFileW(f.c_str(), GENERIC_WRITE, 0, nullptr, OPEN_EXISTING, FILE_FLAG_OPEN_REPARSE_POINT, nullptr);
+                        if (h != INVALID_HANDLE_VALUE) CloseHandle(h);
+                        return h != INVALID_HANDLE_VALUE;
+                    }),
+                    check.end());
+    }
     if (check.empty()) return true;
     bool uninstalling = IsUninstaller();
     FilesInUse fu(check);
@@ -4310,7 +4321,12 @@ static void FocusStartedProgram(const std::wstring& exe, DWORD ms) {
         EnumWindows([](HWND w, LPARAM lp) -> BOOL {
             Find* q = (Find*)lp;
             DWORD pid = 0;
-            if (!IsWindowVisible(w) || GetWindow(w, GW_OWNER) || !GetWindowThreadProcessId(w, &pid)) return TRUE;
+            // Only a window that Alt+Tab shows. Some programs (Tauri's, say) first make
+            // an invisible helper window that counts as visible: with the focus there,
+            // the program seems active, but its real window is not.
+            if (!IsWindowVisible(w) || IsIconic(w) || GetWindow(w, GW_OWNER) ||
+                (GetWindowLongPtrW(w, GWL_EXSTYLE) & (WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE)) || !GetWindowThreadProcessId(w, &pid))
+                return TRUE;
             HANDLE p = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, FALSE, pid);
             wchar_t path[MAX_PATH * 2];
             DWORD n = ARRAYSIZE(path);
@@ -4318,7 +4334,17 @@ static void FocusStartedProgram(const std::wstring& exe, DWORD ms) {
             if (p) CloseHandle(p);
             return !q->h;
         }, (LPARAM)&f);
-    if (f.h) SetForegroundWindow(f.h);
+    // The window may still be starting: until it has the focus, for a moment.
+    int tries = 0;
+    // (TakeForeground: setup may not have the focus itself, if the user clicked
+    // somewhere else meanwhile.)
+    for (; f.h && tries < 10 && GetForegroundWindow() != f.h; ++tries) {
+        TakeForeground(f.h);
+        Sleep(50);
+    }
+    Log(!f.h ? L"Focus: no window of " + exe + L" appeared in time"
+             : GetForegroundWindow() == f.h ? L"Focus: passed on to " + exe + L" (tries: " + std::to_wstring(tries) + L")"
+                                            : L"Focus: could not be passed on to " + exe);
 }
 
 // ---- Install scope and elevation --------------------------------------------

@@ -40,15 +40,15 @@ in the source repository. It needs SetupBuilder 2.8.0 or newer.
 ```ini
 InstallScope=preferuser         ; both scopes are possible, "only for me" first
 CustomUIAsksScope=yes           ; the page asks, not a Windows dialog
-DefaultDirName={autopf}\Example\My App
+DefaultDirName={autopf}\My App
 CustomUI=ui
 CustomUIFallback=no             ; a Tauri app needs WebView2 anyway
 CustomUISilent=yes              ; the page also runs for updates and silent installs
 ```
 
-- **The folder** is not `{autopf}\My App`, because Tauri's MSI installs there.
-  The old copy is uninstalled only after the new one is in place, so the two
-  need different folders. Publisher and name together are a good choice.
+- **The folder** is for new installations. A copy from Tauri's installers is
+  taken over in its own folder (see [below](#copies-from-tauris-installers)).
+  Put the same folder in `programFiles` at the top of `ui\app.js`.
 - **WebView2:** Windows 11 has it. Where it is missing, setup says so and offers
   the download.
 - **License:** set `LicenseFile` and the first page gets a link that shows it
@@ -124,15 +124,20 @@ Get-ItemProperty HKCU:\Software\Microsoft\Windows\CurrentVersion\Uninstall\*, HK
   Where-Object DisplayName -eq 'My App' | Select-Object DisplayName, Publisher, UninstallString
 ```
 
-Then the page goes through these steps:
+Then it takes the copy over, in the same folder, so shortcuts and pinned icons
+keep working. How depends on the installer:
 
-1. It installs the new copy.
-2. It runs the old copy's uninstaller silently, and waits until it is done.
-3. It opens the app, or lets the user do that.
+| | Steps | If installing fails |
+|---|---|---|
+| `setup.exe` | 1. Install over the old files. 2. Delete the old entry from Settings > Apps, without running the old uninstaller | Setup puts the old files back: the old copy still works |
+| MSI | 1. Uninstall the MSI. 2. Install in the same folder | The app is gone until setup is run again. Its data stays |
 
-If step 1 fails, the old copy still works. If step 2 fails, the page says that
-the old one is still there.
+An MSI must go first: Windows Installer keeps its own record of it, which only an
+uninstall removes, and that deletes the program. So before it does, the page makes
+sure that the app is closed and that there is enough free space.
 
+An old copy in another folder is uninstalled after the new one is in. That
+happens when the user changes between "Only for me" and "For everyone".
 - **The scope stays the same.** After the MSI the page suggests "For everyone", and
   an update uses that, so Windows asks for permission once.
 - **The app's data stays.** It is in `%APPDATA%\<identifier>` and
