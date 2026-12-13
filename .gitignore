@@ -12,6 +12,7 @@ build/
 /SetupBuilder.exe
 /SetupBuilderCmd.exe
 example/app/Counter.exe
+example/tauri/bin/
 Output/
 
 # Downloaded WebView2 SDK and LZMA SDK source (build.cmd fetches them)

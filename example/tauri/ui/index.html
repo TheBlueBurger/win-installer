@@ -1,0 +1,30 @@
+<!doctype html>
+<!-- Installer and uninstaller page; app.js picks the flow from setup.info.mode. -->
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <link rel="icon" href="data:,">
+  <link rel="stylesheet" href="style.css">
+  <title>Setup</title>
+</head>
+<body>
+  <main id="view" aria-live="polite"></main>
+
+  <dialog id="ask" aria-labelledby="ask-title" aria-describedby="ask-text">
+    <h2 id="ask-title"></h2>
+    <p id="ask-text"></p>
+    <div class="actions">
+      <button type="button" id="ask-no"></button>
+      <button type="button" id="ask-yes" class="primary"></button>
+    </div>
+  </dialog>
+
+  <dialog id="license" aria-labelledby="license-title">
+    <h2 id="license-title">License</h2>
+    <pre id="license-text" tabindex="0"></pre>
+    <form method="dialog" class="actions"><button class="primary">Close</button></form>
+  </dialog>
+
+  <script src="app.js"></script>
+</body>
+</html>

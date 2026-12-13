@@ -1,4 +1,4 @@
-SetupBuilder 2.7.2
+SetupBuilder 2.8.0
 ================
 
 SetupBuilder creates single-file Windows installers with a classic setup
@@ -24,7 +24,7 @@ Exit code 0 means success, 1 a build error, 2 a usage error. To sign your
 installers, set a sign command under Build > Code Signing (or pass /SIGN=).
 
 Installers you build accept:
-  /S  /DIR="path"  /NORUN  /LOG="file"  /WAITPID=pid  /UPDATE
+  /S  /P  /DIR="path"  /NORUN  /LOG="file"  /WAITPID=pid  /UPDATE
   /ALLUSERS  /CURRENTUSER  /COMPONENTS="a,b"  /CLOSEAPPS  /ALLOWDOWNGRADE
   /NATIVEUI  /WEBDEVTOOLS  /?
 Exit codes: 0 success, 1 failed, 2 cancelled, 3 not installed (/UPDATE),

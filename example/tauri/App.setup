@@ -1,0 +1,47 @@
+; SetupBuilder project for a Tauri 2 app. The guide is docs\tauri.md.
+; Copy this folder into your project as "installer", change the lines marked
+; "yours" (here and at the top of ui\app.js), and run build.ps1.
+
+[Setup]
+; yours: the first five, SetupIcon and LicenseFile
+AppName=My App
+AppVersion=1.0.0
+AppPublisher=Example
+AppURL=https://example.com
+; The identifier from tauri.conf.json. Never change it once people have the app.
+AppId=com.example.myapp
+;SetupIcon=..\src-tauri\icons\icon.ico
+; With a license (.txt or .rtf), the first page has a link that shows it.
+;LicenseFile=..\LICENSE
+
+; The page asks "only for me" or "for everyone". Not {autopf}\My App: Tauri's
+; MSI uses that folder, and its copy is removed only once the new one is there.
+InstallScope=preferuser
+CustomUIAsksScope=yes
+DefaultDirName={autopf}\Example\My App
+MinVersion=10.0
+OutputFile=Output\MyAppSetup.exe
+WizardColor=#3B6FE0
+Compression=lzma2
+
+; One page for installing and uninstalling. Tauri apps need WebView2 as well, so
+; there is no classic wizard to fall back to.
+CustomUI=ui
+CustomUISize=600x460
+UninstallCustomUI=ui
+UninstallCustomUISize=560x400
+CustomUIFallback=no
+; The page also runs for updates (/P) and silent installs (/S).
+CustomUISilent=yes
+
+[Files]
+; build.ps1 puts the app here. Add sidecars and resources from your bundle too.
+Source: "bin\myapp.exe"; DestDir: "{app}"
+
+[Shortcuts]
+Name: "My App"; Location: startmenu; Target: "{app}\myapp.exe"
+Name: "My App"; Location: desktop; Target: "{app}\myapp.exe"; Description: "Add a shortcut to the desktop"; Flags: optional unchecked
+
+[Run]
+; Without skipifsilent, so that the app opens again after it updated itself.
+Filename: "{app}\myapp.exe"; Description: "Open My App"; Flags: postinstall nowait

@@ -125,7 +125,9 @@ the checked `postinstall` entries (unless they have `skipifsilent`).
 
 ## Testing a web UI
 
-A silent install never shows the web UI. To test the page, start setup
+A silent install never shows the web UI, unless the project has
+`CustomUISilent=yes`: its page then decides, and may ask something
+([webui.md](webui.md#silent-installs)). To test the page, start setup
 normally and drive the page through the Chrome DevTools Protocol, which
 WebView2 supports. Set this environment variable for the setup process:
 

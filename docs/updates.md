@@ -92,6 +92,8 @@ Setup cannot replace files that are in use.
 
 ## Updating from inside the app
 
+For a Tauri app and its updater plugin, see [tauri.md](tauri.md).
+
 SetupBuilder has no update checker; your app decides when to update, for
 example by comparing its version with one on your server.
 
@@ -99,7 +101,8 @@ example by comparing its version with one on your server.
    your server, or its Authenticode signature.
 2. Start it with `/S /UPDATE /WAITPID=<the app's process ID>` and exit the
    app.
-   - `/S` installs without any UI.
+   - `/S` installs without any UI. To show the progress, use `/P` and a web UI
+     with `CustomUISilent=yes` ([webui.md](webui.md#silent-installs)).
    - `/UPDATE` only updates: if the app is no longer installed (the user
      uninstalled it in the meantime), setup installs nothing and exits with
      code `3`.

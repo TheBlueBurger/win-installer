@@ -25,6 +25,8 @@
 #define IDC_UWEBUI_W        1507
 #define IDC_UWEBUI_H        1508
 #define IDC_WEBUI_ENABLE    1509
+#define IDC_WEBUI_SILENT    1510
+#define IDC_WEBUI_SCOPE     1511
 #define IDD_EDIT_FILE       210
 #define IDD_EDIT_SHORTCUT   211
 #define IDD_EDIT_RUN        212

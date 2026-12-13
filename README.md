@@ -206,7 +206,8 @@ Installers built with SetupBuilder accept:
 
 | Switch | Meaning |
 |---|---|
-| `/S`, `/SILENT`, `/VERYSILENT`, `/QUIET` | Install without any UI |
+| `/S`, `/SILENT`, `/VERYSILENT`, `/QUIET` | Install without any UI (a web UI with `CustomUISilent=yes` may still [show itself](docs/webui.md#silent-installs)) |
+| `/P` | Passive, as the updaters of some frameworks pass it: like `/S`, but a web UI with `CustomUISilent=yes` can show its progress |
 | `/DIR="path"` | Install folder (default: the previous installation's folder, else `DefaultDirName`) |
 | `/NORUN` | Skip post-install programs |
 | `/LOG="file"` | Write a detailed log (also records web UI script errors) |
@@ -318,6 +319,7 @@ tools/                 Helper scripts
 - [docs/project-file.md](docs/project-file.md): complete `.setup` reference
 - [docs/updates.md](docs/updates.md): shipping new versions of your app (what to keep the same, what an update does, updating from inside the app, testing an update)
 - [docs/webui.md](docs/webui.md): building custom HTML installer and uninstaller pages
+- [docs/tauri.md](docs/tauri.md): an installer for Tauri apps that works with their updater and takes over copies from Tauri's own installers
 - [docs/architecture.md](docs/architecture.md): how installers are put
   together (payload format, slicing, uninstall flow, registry use, WebView2
   hosting)

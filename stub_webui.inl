@@ -158,8 +158,9 @@ static std::wstring JsonNames(const std::wstring& list) {
 // ===========================================================================
 // State
 // ===========================================================================
-enum { WM_APP_WEBCMD = WM_APP + 20, WM_APP_WEBCLOSE, WM_APP_WEBFAIL, WM_APP_WEBREPLY };
-enum { kLoadTimer = 1 };
+enum { WM_APP_WEBCMD = WM_APP + 20, WM_APP_WEBCLOSE, WM_APP_WEBFAIL, WM_APP_WEBREPLY, WM_APP_WEBSWITCHED, WM_APP_WEBEXIT };
+enum { kLoadTimer = 1, kIdleTimer = 2 };
+static const ULONGLONG kHiddenIdleMs = 120000;  // a hidden page that does nothing for this long is given up
 static const wchar_t kWebOrigin[] = L"https://setup.local/";
 static const wchar_t kWebView2Download[] = L"https://go.microsoft.com/fwlink/p/?LinkId=2124703";
 
@@ -172,6 +173,12 @@ static struct {
     std::wstring userDataDir, failReason;
     bool failed = false, shown = false, devTools = false, uninstallMode = false;
     bool done = false, cancelled = false, closePending = false, closeRequestPending = false;
+    bool hidden = false;     // started by /S or /P: no window until the page calls setup.show()
+    bool visible = false, wantShow = false;
+    bool finishing = false;
+    bool switching = false;  // an elevated copy has been asked for or is running (setup.switchScope)
+    int pendingExec = 0, exitCode = -1;  // exitCode: from setup.close({ exitCode }) or the elevated copy
+    ULONGLONG lastCommand = 0;
 } gw;
 
 struct WebCmd {
@@ -304,7 +311,9 @@ static std::wstring InfoJson() {
     };
     wchar_t color[8];
     swprintf_s(color, L"#%02X%02X%02X", GetRValue(g.wizColor), GetGValue(g.wizColor), GetBValue(g.wizColor));
-    kv(L"apiVersion", L"3");  // 3: info.installed, done.canRetry
+    // 3: info.installed, done.canRetry. 4: show, switchScope, close({ exitCode }), exec asUser,
+    // info.unattended, update, canSwitchScope, preferredScope and state.
+    kv(L"apiVersion", L"4");
     kv(L"mode", gw.uninstallMode ? L"\"uninstall\"" : L"\"install\"");
     kv(L"appName", JStr(g.appName));
     kv(L"appVersion", JStr(g.appVersion));
@@ -332,6 +341,11 @@ static std::wstring InfoJson() {
     kv(L"admin", JBool(g.admin));
     kv(L"scope", g.admin ? L"\"global\"" : L"\"user\"");
     kv(L"elevated", JBool(g.elevated));
+    kv(L"canSwitchScope", JBool(g.canSwitchScope && !gw.uninstallMode));
+    kv(L"preferredScope", cfg.Get(L"Scope") == L"preferglobal" || cfg.Get(L"Scope") == L"global" ? L"\"global\"" : L"\"user\"");
+    kv(L"unattended", !gw.hidden ? L"null" : g.passive ? L"\"passive\"" : L"\"silent\"");
+    kv(L"update", JBool(g.updateOnly));
+    kv(L"state", g.pageState.empty() ? L"null" : JStr(g.pageState));  // parsed by the setup API
     kv(L"uninstaller", JBool(cfg.GetBool(L"Uninstaller", true)));
     kv(L"appsList", JBool(RegisterInAppsList()));
     kv(L"wizardColor", JStr(color));
@@ -434,6 +448,7 @@ static const wchar_t kWebShim[] = LR"JS(
   document.addEventListener('DOMContentLoaded', () => log(`page loaded: ${location.pathname}`));
   const info = window.__setupInfo;
   delete window.__setupInfo;
+  try { info.state = info.state === null ? null : JSON.parse(info.state); } catch { info.state = null; }
   Object.defineProperty(window, 'setup', { value: Object.freeze({
     info: Object.freeze(info),
     on(event, fn) {
@@ -454,7 +469,9 @@ static const wchar_t kWebShim[] = LR"JS(
     setRegistryValue: (options) => call('setRegistryValue', options),
     cancel: () => call('cancel'),
     finish: (options) => call('finish', options),
-    close: () => call('close'),
+    close: (options) => call('close', options),
+    show: () => call('show'),
+    switchScope: (scope, state) => call('switchScope', { scope, state: state === undefined ? '' : JSON.stringify(state) }),
     openUrl: (url) => call('openUrl', { url }),
     log,
   }) });
@@ -484,7 +501,7 @@ static void DeleteTree(const std::wstring& dir);
 
 struct ExecJob {
     std::wstring id, file, args, cwd;
-    bool wait = true, hidden = true, capture = false, elevate = false;
+    bool wait = true, hidden = true, capture = false, elevate = false, asUser = false;
     DWORD timeout = 0;  // ms, 0 = no limit
 };
 
@@ -609,9 +626,22 @@ static std::wstring RunExecJob(ExecJob j) {
         return L"{\"ok\":true,\"exitCode\":" + std::to_wstring((int)code) + L",\"output\":" + JStr(DecodeConsole(out)) +
                L",\"timedOut\":" + JBool(timedOut) + L"}";
     }
+    if (j.asUser && g.elevated && HasLimitedToken()) {  // without administrator rights, or not at all
+        HANDLE p = StartAsShellUser(j.file, L"\"" + j.file + L"\"" + (j.args.empty() ? L"" : L" " + j.args), j.cwd);
+        if (!p) return fail(L"Unable to run \"" + j.file + L"\" without administrator rights: " + ErrText(GetLastError()));
+        std::wstring exit = L"null";
+        bool timedOut = false;
+        DWORD code = 0;
+        if (j.wait) {
+            timedOut = WaitForSingleObject(p, j.timeout ? j.timeout : INFINITE) == WAIT_TIMEOUT;
+            if (!timedOut && GetExitCodeProcess(p, &code)) exit = std::to_wstring((int)code);
+        }
+        CloseHandle(p);
+        return L"{\"ok\":true,\"exitCode\":" + exit + L",\"output\":\"\",\"timedOut\":" + JBool(timedOut) + L"}";
+    }
     SHELLEXECUTEINFOW sei = {sizeof(sei)};
     sei.fMask = SEE_MASK_NOCLOSEPROCESS | SEE_MASK_NOASYNC | SEE_MASK_FLAG_NO_UI;
-    sei.hwnd = gw.wnd;
+    sei.hwnd = gw.visible ? gw.wnd : nullptr;
     sei.lpVerb = j.elevate ? L"runas" : nullptr;
     sei.lpFile = j.file.c_str();
     sei.lpParameters = j.args.empty() ? nullptr : j.args.c_str();
@@ -637,8 +667,74 @@ static DWORD WINAPI ExecThread(LPVOID p) {
     auto* reply = new std::pair<std::wstring, std::wstring>(j->id, RunExecJob(*j));
     CoUninitialize();
     delete j;
-    if (!PostMessageW(gw.wnd, WM_APP_WEBREPLY, 0, (LPARAM)reply)) delete reply;
+    if (!PostMessageW(gw.wnd, WM_APP_WEBREPLY, 1, (LPARAM)reply)) delete reply;
     return 0;
+}
+
+// setup.switchScope("global", state): starts this setup again with administrator
+// rights for all users, and the page there gets `state` as setup.info.state.
+// Once it runs, this window disappears; it waits and passes on the exit code.
+// When the user declines the UAC prompt, the page just goes on.
+struct SwitchJob { std::wstring id, params; };
+
+static DWORD WINAPI SwitchThread(LPVOID p) {
+    SwitchJob* j = (SwitchJob*)p;
+    CoInitializeEx(nullptr, COINIT_APARTMENTTHREADED | COINIT_DISABLE_OLE1DDE);
+    SHELLEXECUTEINFOW sei = {sizeof(sei)};
+    sei.fMask = SEE_MASK_NOCLOSEPROCESS | SEE_MASK_NOASYNC | SEE_MASK_FLAG_NO_UI;
+    sei.hwnd = gw.visible ? gw.wnd : nullptr;
+    sei.lpVerb = L"runas";
+    sei.lpFile = g.exePath.c_str();
+    sei.lpParameters = j->params.c_str();
+    sei.lpDirectory = g.exeDir.c_str();
+    sei.nShow = SW_SHOWNORMAL;
+    if (!ShellExecuteExW(&sei) || !sei.hProcess) {
+        DWORD e = GetLastError();
+        Log(L"Not restarted with administrator rights: " + ErrText(e));
+        auto* reply = new std::pair<std::wstring, std::wstring>(
+            j->id, L"{\"ok\":false,\"declined\":" + JBool(e == ERROR_CANCELLED) + L",\"error\":" + JStr(ErrText(e)) + L"}");
+        if (!PostMessageW(gw.wnd, WM_APP_WEBREPLY, 2, (LPARAM)reply)) delete reply;
+    } else {
+        // This window goes only when the other one is there: hidden sooner, the
+        // focus would pass to some other program, and Windows would not let the
+        // new window take it back. A silent copy may never show one.
+        DWORD pid = GetProcessId(sei.hProcess);
+        for (int i = 0; i < 100 && WaitForSingleObject(sei.hProcess, 100) == WAIT_TIMEOUT; ++i) {
+            AllowSetForegroundWindow(pid);  // ends with the next input, so repeated
+            if (HasVisibleWindow(pid)) break;
+        }
+        PostMessageW(gw.wnd, WM_APP_WEBSWITCHED, 0, 0);
+        WaitForSingleObject(sei.hProcess, INFINITE);
+        DWORD code = 1;
+        GetExitCodeProcess(sei.hProcess, &code);
+        CloseHandle(sei.hProcess);
+        PostMessageW(gw.wnd, WM_APP_WEBEXIT, code, 0);
+    }
+    CoUninitialize();
+    delete j;
+    return 0;
+}
+
+static void ShowPageWindow() {
+    if (gw.visible) return;
+    gw.visible = true;
+    ShowWindow(gw.wnd, SW_SHOWNORMAL);
+    // The control was created while the window was hidden; tell it it is visible now.
+    RECT rc;
+    GetClientRect(gw.wnd, &rc);
+    gw.ctrl->put_Bounds(rc);
+    gw.ctrl->put_IsVisible(FALSE);
+    gw.ctrl->put_IsVisible(TRUE);
+    if (!TakeForeground(gw.wnd)) {
+        // Windows keeps the focus where the user is working. At least put the
+        // window on top once, and flash its taskbar button.
+        SetWindowPos(gw.wnd, HWND_TOPMOST, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
+        SetWindowPos(gw.wnd, HWND_NOTOPMOST, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
+        FLASHWINFO fw = {sizeof(fw), gw.wnd, FLASHW_TRAY | FLASHW_TIMERNOFG, 0, 0};
+        FlashWindowEx(&fw);
+        Log(L"Web UI: the window could not take the focus");
+    }
+    gw.ctrl->MoveFocus(COREWEBVIEW2_MOVE_FOCUS_REASON_PROGRAMMATIC);
 }
 
 static std::wstring NormalizePath(const std::wstring& p) {
@@ -743,6 +839,7 @@ static void WebDefaultClose() {
 
 static void HandleWebCommand(WebCmd& c) {
     gw.closeRequestPending = false;
+    gw.lastCommand = GetTickCount64();
     const std::wstring& cmd = c.cmd;
     if (cmd == L"browseForFolder") {
         std::wstring p = PickInstallFolder(gw.wnd, c.args[L"path"].Text(g.installDir));
@@ -775,12 +872,16 @@ static void HandleWebCommand(WebCmd& c) {
         if (c.args[L"hidden"].t == JValue::kBool) j->hidden = c.args[L"hidden"].b;
         if (c.args[L"capture"].t == JValue::kBool) j->capture = c.args[L"capture"].b;
         if (c.args[L"elevate"].t == JValue::kBool) j->elevate = c.args[L"elevate"].b;
+        if (c.args[L"asUser"].t == JValue::kBool) j->asUser = c.args[L"asUser"].b;
+        if (j->asUser && (j->elevate || j->capture)) { delete j; return WebFail(c, L"exec: asUser cannot be combined with elevate or capture"); }
         if (c.args[L"timeout"].t == JValue::kNum && c.args[L"timeout"].n > 0)  // also infinity and NaN, without undefined casts
             j->timeout = c.args[L"timeout"].n < 4294967294.0 ? (DWORD)c.args[L"timeout"].n : INFINITE;
         if (j->file.empty()) { delete j; return WebFail(c, L"exec: 'file' is required"); }
+        if (j->elevate && !g.elevated && gw.visible) TakeForeground(gw.wnd);  // or the prompt only blinks in the taskbar
         // Runs on a worker thread so the page stays responsive; replies via WM_APP_WEBREPLY.
         HANDLE t = CreateThread(nullptr, 0, ExecThread, j, 0, nullptr);
         if (!t) { delete j; return WebFail(c, L"exec: " + ErrText(GetLastError())); }
+        ++gw.pendingExec;
         CloseHandle(t);
     } else if (cmd == L"expand") {
         WebReply(c, JStr(ExpandConstants(c.args[L"text"].Text())));
@@ -975,6 +1076,7 @@ static void HandleWebCommand(WebCmd& c) {
         WebReply(c, L"{\"ok\":true,\"existed\":" + JBool(existed) + L"}");
     } else if (cmd == L"install") {
         if (gw.uninstallMode) return WebFail(c, L"install() is not available in the uninstaller.");
+        if (gw.switching) return WebReply(c, L"{\"ok\":false,\"error\":" + JStr(L"Setup is restarting with administrator rights.") + L"}");
         if (g.installing || gw.done)  // resolves, like every other failure of install()
             return WebReply(c, L"{\"ok\":false,\"error\":" + JStr(g.installing ? L"Setup is already installing." : L"Setup has already finished.") + L"}");
         std::wstring path = cfg.GetBool(L"AllowChangeDir", true) ? c.args[L"dir"].Text(g.installDir) : g.installDir;
@@ -1010,20 +1112,62 @@ static void HandleWebCommand(WebCmd& c) {
         WebReply(c, L"{\"cancelling\":" + JBool(can) + L"}");
     } else if (cmd == L"finish") {
         if (g.installing) return WebFail(c, L"Installation is still in progress.");
+        if (gw.finishing) return WebReply(c, L"true");
+        gw.finishing = true;
+        std::wstring started;  // the last program, whose window gets the focus
         if (g.success && !g.noRun && !gw.uninstallMode) {
             const JValue& run = c.args[L"run"];
             RunPostInstallWhere([&](size_t i, const RunEntry& r) {
-                if (run.t != JValue::kArr) return !HasFlag(r.flags, L"unchecked");
-                for (auto& v : run.a) if (v.t == JValue::kNum && v.n >= 0 && (size_t)v.n == i) return true;
-                return false;
+                bool pick = run.t != JValue::kArr && !HasFlag(r.flags, L"unchecked");
+                if (run.t == JValue::kArr)
+                    for (auto& v : run.a) pick |= v.t == JValue::kNum && v.n >= 0 && (size_t)v.n == i;
+                if (pick) started = ExpandConstants(r.file);
+                return pick;
             });
         }
         WebReply(c, L"true");
-        PostMessageW(gw.wnd, WM_APP_WEBCLOSE, 0, 0);
+        // The window stays until the program's is there, so that the focus goes
+        // from one to the other and not to whatever is behind them.
+        bool wait = gw.visible && started.size() > 4 && IEquals(started.substr(started.size() - 4), L".exe");
+        HANDLE t = wait ? CreateThread(nullptr, 0, [](LPVOID p) -> DWORD {
+            std::wstring* exe = (std::wstring*)p;
+            FocusStartedProgram(*exe, 4000);
+            delete exe;
+            PostMessageW(gw.wnd, WM_APP_WEBCLOSE, 0, 0);
+            return 0;
+        }, new std::wstring(started), 0, nullptr) : nullptr;
+        if (t) CloseHandle(t);
+        else PostMessageW(gw.wnd, WM_APP_WEBCLOSE, 0, 0);
     } else if (cmd == L"close") {
         if (g.installing) return WebFail(c, L"Installation is in progress; call setup.cancel() first.");
+        const JValue& code = c.args[L"exitCode"];
+        if (code.t == JValue::kNum && code.n >= 0 && code.n <= 65535) gw.exitCode = (int)code.n;
         WebReply(c, L"true");
         PostMessageW(gw.wnd, WM_APP_WEBCLOSE, 0, 0);
+    } else if (cmd == L"show") {
+        if (!CanShowWindows()) return WebReply(c, L"false");
+        if (!gw.visible && !gw.wantShow) {
+            Log(L"The page shows its window");
+            g.silent = false;  // someone can answer from now on
+            if (gw.shown) ShowPageWindow();
+            else gw.wantShow = true;  // as soon as the page has loaded
+        }
+        WebReply(c, L"true");
+    } else if (cmd == L"switchScope") {
+        if (c.args[L"scope"].Text() != L"global") return WebFail(c, L"switchScope: only \"global\" is supported; setup starts for the current user");
+        if (!g.canSwitchScope) return WebFail(c, L"switchScope: the scope cannot be changed (see setup.info.canSwitchScope)");
+        if (g.installing || gw.done || gw.switching) return WebReply(c, L"{\"ok\":false,\"declined\":false,\"error\":" + JStr(L"Setup is busy.") + L"}");
+        std::wstring state = c.args[L"state"].Text();
+        if (WideToUtf8(state).size() > kMaxPageState) return WebFail(c, L"switchScope: state is larger than 4 KB");
+        if (!CanShowWindows()) return WebReply(c, L"{\"ok\":false,\"declined\":false,\"error\":" + JStr(L"Nobody can answer the permission prompt.") + L"}");
+        SwitchJob* j = new SwitchJob{c.id, std::wstring(PathGetArgsW(GetCommandLineW())) + L" /ALLUSERS"};
+        if (!state.empty()) j->params += L" /PAGESTATE=" + EncodePageState(state);
+        Log(L"The page chose all users: restarting with administrator rights");
+        gw.switching = true;
+        if (gw.visible) TakeForeground(gw.wnd);  // or the prompt only blinks in the taskbar
+        HANDLE t = CreateThread(nullptr, 0, SwitchThread, j, 0, nullptr);
+        if (!t) { gw.switching = false; delete j; return WebFail(c, L"switchScope: " + ErrText(GetLastError())); }
+        CloseHandle(t);
     } else if (cmd == L"openUrl") {
         std::wstring url = c.args[L"url"].Text();
         WebReply(c, JBool(OpenLink(url, gw.wnd)));  // http(s) and mailto only, never with administrator rights
@@ -1175,16 +1319,8 @@ static void ConfigureWebView(HWND h) {
             }
             gw.shown = true;
             KillTimer(gw.wnd, kLoadTimer);
-            ShowWindow(gw.wnd, SW_SHOWNORMAL);
-            // The control was created while the window was hidden; tell it it is visible now.
-            RECT rc;
-            GetClientRect(gw.wnd, &rc);
-            gw.ctrl->put_Bounds(rc);
-            gw.ctrl->put_IsVisible(FALSE);
-            gw.ctrl->put_IsVisible(TRUE);
-            SetForegroundWindow(gw.wnd);
-            gw.ctrl->MoveFocus(COREWEBVIEW2_MOVE_FOCUS_REASON_PROGRAMMATIC);
-            Log(L"Web UI loaded.");
+            if (!gw.hidden || gw.wantShow) ShowPageWindow();
+            Log(gw.visible ? L"Web UI loaded." : L"Web UI loaded, without showing it.");
             return S_OK;
         }).Get(),
         nullptr);
@@ -1252,7 +1388,9 @@ static bool StartWebView(HWND h) {
         for (auto* v : {L"WEBVIEW2_BROWSER_EXECUTABLE_FOLDER", L"WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS", L"WEBVIEW2_USER_DATA_FOLDER",
                         L"WEBVIEW2_RELEASE_CHANNEL_PREFERENCE", L"WEBVIEW2_PIPE_FOR_SCRIPT_DEBUGGER"})
             SetEnvironmentVariableW(v, nullptr);
-    gw.userDataDir = PrivateTempDir(L"SetupWebView2-");
+    // Started by an elevated setup, the browser drops administrator rights
+    // itself, and then fails if it cannot write to its data folder.
+    gw.userDataDir = PrivateTempDir(L"SetupWebView2-", true);
     if (gw.userDataDir.empty()) { gw.failReason = L"a temporary folder could not be created"; return false; }
     HRESULT hr = CreateCoreWebView2EnvironmentWithOptions(
         nullptr, gw.userDataDir.c_str(), nullptr,
@@ -1314,6 +1452,15 @@ static LRESULT CALLBACK WebWndProc(HWND h, UINT msg, WPARAM wp, LPARAM lp) {
         if (wp == kLoadTimer) {
             KillTimer(h, kLoadTimer);
             WebFailedToStart(L"the page did not load within 20 seconds");
+        } else if (wp == kIdleTimer) {
+            // Nobody can see or close a hidden page that stopped (an error in its
+            // script, say), and other setups would wait for it.
+            if (gw.visible || gw.wantShow) KillTimer(h, kIdleTimer);
+            else if (gw.shown && !g.installing && !gw.switching && !gw.pendingExec && GetTickCount64() - gw.lastCommand > kHiddenIdleMs) {
+                Log(L"The hidden page did nothing for " + std::to_wstring(kHiddenIdleMs / 1000) + L" seconds; closing it");
+                if (!g.success) gw.exitCode = 1;
+                DestroyWindow(h);
+            }
         }
         return 0;
     case WM_APP_WEBFAIL:
@@ -1328,7 +1475,18 @@ static LRESULT CALLBACK WebWndProc(HWND h, UINT msg, WPARAM wp, LPARAM lp) {
     case WM_APP_WEBCLOSE:
         DestroyWindow(h);
         return 0;
+    case WM_APP_WEBSWITCHED:  // the elevated copy shows its own window
+        KillTimer(h, kIdleTimer);
+        ShowWindow(h, SW_HIDE);
+        return 0;
+    case WM_APP_WEBEXIT:
+        gw.exitCode = (int)wp;
+        DestroyWindow(h);
+        return 0;
     case WM_APP_WEBREPLY: {
+        if (wp == 1) --gw.pendingExec;
+        else if (wp == 2) gw.switching = false;
+        gw.lastCommand = GetTickCount64();
         auto* r = (std::pair<std::wstring, std::wstring>*)lp;
         if (!r->first.empty()) WebPost(L"{\"id\":" + r->first + L",\"result\":" + r->second + L"}");
         delete r;
@@ -1353,6 +1511,7 @@ static LRESULT CALLBACK WebWndProc(HWND h, UINT msg, WPARAM wp, LPARAM lp) {
         WebEvent(L"noreturn");
         return 0;
     case WM_APP_DONE: {
+        gw.lastCommand = GetTickCount64();
         g.installing = false;
         gw.done = true;
         gw.cancelled = wp == RESULT_CANCELLED;
@@ -1399,6 +1558,7 @@ static LRESULT CALLBACK WebWndProc(HWND h, UINT msg, WPARAM wp, LPARAM lp) {
         return 0;
     case WM_DESTROY:
         KillTimer(h, kLoadTimer);
+        KillTimer(h, kIdleTimer);
         if (gw.ctrl) gw.ctrl->Close();
         gw.web.Reset();
         gw.ctrl.Reset();
@@ -1456,6 +1616,8 @@ static bool RunWebUi(int& rc) {
                  mi.rcWork.top + (mi.rcWork.bottom - mi.rcWork.top - wh) / 2, ww, wh, SWP_NOZORDER | SWP_NOACTIVATE);
 
     SetTimer(h, kLoadTimer, 20000, nullptr);
+    gw.lastCommand = GetTickCount64();
+    if (gw.hidden) SetTimer(h, kIdleTimer, 10000, nullptr);
     if (!StartWebView(h)) DestroyWindow(h);
 
     MSG m;
@@ -1470,7 +1632,7 @@ static bool RunWebUi(int& rc) {
     // The browser processes exit shortly after the control is closed.
     // Its contents are deleted while the folder is still locked in place (see PrivateTempDir).
     for (int i = 0; i < 50 && !gw.userDataDir.empty() && IsDir(gw.userDataDir); ++i) {
-        DeleteTree(gw.userDataDir);
+        DeleteTreeNoFollow(gw.userDataDir);  // the user can change what is inside
         if (PathIsDirectoryEmptyW(gw.userDataDir.c_str())) break;
         Sleep(100);
     }
@@ -1483,6 +1645,6 @@ static bool RunWebUi(int& rc) {
         Log(L"Web UI unavailable: " + gw.failReason);
         return false;
     }
-    rc = g.success ? 0 : (gw.done && !gw.cancelled ? 1 : 2);
+    rc = gw.exitCode >= 0 ? gw.exitCode : g.success ? 0 : (gw.done && !gw.cancelled ? 1 : 2);
     return true;
 }

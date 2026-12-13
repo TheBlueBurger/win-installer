@@ -305,6 +305,7 @@ static void FillAppPage() {
     UpdateCueBanners();
 }
 
+static void FillWebUiPage();
 static INT_PTR CALLBACK AppPageProc(HWND h, UINT msg, WPARAM wp, LPARAM) {
     switch (msg) {
     case WM_INITDIALOG:
@@ -345,6 +346,9 @@ static INT_PTR CALLBACK AppPageProc(HWND h, UINT msg, WPARAM wp, LPARAM) {
             if (sel >= 0 && sel < (int)ARRAYSIZE(kScopes)) {
                 g.proj.setup.erase(L"privilegesrequired");  // replaced by InstallScope
                 g.proj.Set(L"InstallScope", kScopes[sel].value);
+                // Nothing to ask when the setup offers only one scope.
+                if (!wcsstr(kScopes[sel].value, L"prefer")) g.proj.setup.erase(sp::Lower(L"CustomUIAsksScope"));
+                if (g.pages[PAGE_WEBUI]) FillWebUiPage();
             }
             MarkDirty();
             UpdateCueBanners();
@@ -524,6 +528,9 @@ static void UpdateWebUiControls() {
     for (int id : {IDC_WEBUI_W, IDC_WEBUI_H}) EnableWindow(GetDlgItem(p, id), inst);
     for (int id : {IDC_UWEBUI_W, IDC_UWEBUI_H}) EnableWindow(GetDlgItem(p, id), uninst);
     EnableWindow(GetDlgItem(p, IDC_WEBUI_FALLBACK), inst || uninst);
+    EnableWindow(GetDlgItem(p, IDC_WEBUI_SILENT), inst);
+    std::wstring scope = InstallScope(g.proj);  // only a setup that offers both has something to ask
+    EnableWindow(GetDlgItem(p, IDC_WEBUI_SCOPE), inst && (scope == L"preferuser" || scope == L"preferglobal"));
 }
 
 static void FillSize(HWND p, const wchar_t* key, int idW, int idH) {
@@ -540,7 +547,7 @@ static void StoreSize(HWND h, const wchar_t* key, int idW, int idH, const wchar_
     MarkDirty();
 }
 
-static void FillWebUiPage() {
+static void FillWebUiPage() {  // also after the install scope changed
     HWND p = g.pages[PAGE_WEBUI];
     SetDlgItemTextW(p, IDC_WEBUI_DIR, Raw(L"CustomUI").c_str());
     SetDlgItemTextW(p, IDC_UWEBUI_DIR, Raw(L"UninstallCustomUI").c_str());
@@ -548,6 +555,10 @@ static void FillWebUiPage() {
     FillSize(p, L"UninstallCustomUISize", IDC_UWEBUI_W, IDC_UWEBUI_H);
     std::wstring fb = sp::Lower(g.proj.Get(L"CustomUIFallback", L"yes"));
     Check(p, IDC_WEBUI_FALLBACK, fb == L"yes" || fb == L"true" || fb == L"1");
+    for (auto& [id, key] : {std::pair{IDC_WEBUI_SILENT, L"CustomUISilent"}, std::pair{IDC_WEBUI_SCOPE, L"CustomUIAsksScope"}}) {
+        std::wstring v = sp::Lower(g.proj.Get(key, L"no"));
+        Check(p, id, v == L"yes" || v == L"true" || v == L"1");
+    }
     std::wstring use = sp::Lower(g.proj.Get(L"UseCustomUI", L"yes"));
     Check(p, IDC_WEBUI_ENABLE, use == L"yes" || use == L"true" || use == L"1");
     UpdateWebUiControls();
@@ -580,6 +591,11 @@ static INT_PTR CALLBACK WebUiPageProc(HWND h, UINT msg, WPARAM wp, LPARAM) {
             UpdateWebUiControls();
         } else if (id == IDC_WEBUI_FALLBACK) {
             g.proj.Set(L"CustomUIFallback", IsChecked(h, id) ? L"yes" : L"no");
+            MarkDirty();
+        } else if (id == IDC_WEBUI_SILENT || id == IDC_WEBUI_SCOPE) {
+            const wchar_t* key = id == IDC_WEBUI_SILENT ? L"CustomUISilent" : L"CustomUIAsksScope";
+            if (IsChecked(h, id)) g.proj.Set(key, L"yes");
+            else g.proj.setup.erase(sp::Lower(key));
             MarkDirty();
         } else if (id == IDC_WEBUI_BROWSE || id == IDC_UWEBUI_BROWSE) {
             std::wstring d = PickFolder(g.main);
@@ -2145,7 +2161,7 @@ static INT_PTR CALLBACK MainProc(HWND h, UINT msg, WPARAM wp, LPARAM lp) {
             break;
         }
         case ID_HELP_ABOUT:
-            MessageBoxW(h, L"SetupBuilder 2.7.2\n\nBuilds Windows installers with a classic setup wizard, LZMS or LZMA2 "
+            MessageBoxW(h, L"SetupBuilder 2.8.0\n\nBuilds Windows installers with a classic setup wizard, LZMS or LZMA2 "
                            L"compression, shortcuts, post-install programs, an uninstaller and an entry in "
                            L"Settings > Apps.\n\nCommand-line compiler: SetupBuilderCmd.exe <project.setup>",
                         L"About SetupBuilder", MB_OK | MB_ICONINFORMATION);

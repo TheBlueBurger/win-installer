@@ -133,6 +133,10 @@ static struct {
     std::wstring tmpDir;  // {tmp}: private temporary folder, created on first use, deleted at exit
     std::wstring prevDir;  // where the app is installed now (Settings > Apps entry), if it is
     std::wstring prevVersion;  // its DisplayVersion there (may be empty)
+    bool passive = false;         // /P rather than /S (silent is set for both)
+    bool updateOnly = false;      // /UPDATE
+    bool canSwitchScope = false;  // the page may ask who to install for (CustomUIAsksScope)
+    std::wstring pageState;       // JSON the page passed to setup.switchScope()
     std::vector<char> runOffered;  // [Run] postinstall entries offered after installing (Components + Check:)
     ULONGLONG requiredBytes = 0, payloadBytes = 0;  // requiredBytes: for the selected components
     std::map<std::wstring, bool> compSel;  // [Components] name -> selected
@@ -362,14 +366,31 @@ static std::wstring TempBase() {
     return base;
 }
 
+// An ACE giving the user this process runs as full access, or "".
+static std::wstring CurrentUserAce() {
+    HANDLE t;
+    if (!OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &t)) return L"";
+    BYTE buf[256];
+    DWORD n = 0;
+    LPWSTR sid = nullptr;
+    std::wstring ace;
+    if (GetTokenInformation(t, TokenUser, buf, sizeof(buf), &n) && ConvertSidToStringSidW(((TOKEN_USER*)buf)->User.Sid, &sid)) {
+        ace = std::wstring(L"(A;OICI;FA;;;") + sid + L")";
+        LocalFree(sid);
+    }
+    CloseHandle(t);
+    return ace;
+}
+
 // Creates "<TempBase><prefix><pid>-<n>". Returns an empty string on failure.
-static std::wstring PrivateTempDir(const wchar_t* prefix) {
+// Elevated, only administrators can open it. With userToo, so can the user
+// without administrator rights: what is inside must then not be trusted.
+static std::wstring PrivateTempDir(const wchar_t* prefix, bool userToo = false) {
     std::wstring tempBase = TempBase();
     if (tempBase.empty()) return L"";
     PSECURITY_DESCRIPTOR sd = nullptr;
-    if (g.elevated &&
-        !ConvertStringSecurityDescriptorToSecurityDescriptorW(L"O:BAD:P(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)", SDDL_REVISION_1, &sd, nullptr))
-        return L"";
+    std::wstring sddl = L"O:BAD:P(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)" + (userToo ? CurrentUserAce() : L"");
+    if (g.elevated && !ConvertStringSecurityDescriptorToSecurityDescriptorW(sddl.c_str(), SDDL_REVISION_1, &sd, nullptr)) return L"";
     SECURITY_ATTRIBUTES sa = {sizeof(sa), sd, FALSE};
     std::wstring result;
     ULONGLONG seed = GetTickCount64();
@@ -1014,9 +1035,19 @@ static void AddUninstallDirs(InstallState& st, std::wstring dir) {
     }
 }
 
+// A virus scanner, the search indexer or Explorer often has a file open for a
+// moment, above all one written just before. So an error that may be such a
+// lock is retried for up to 3 seconds before anyone is asked or setup fails.
+static bool WaitForBriefLock(int& tries) {
+    if (tries >= 30 || g_cancel) return false;
+    ++tries;
+    Sleep(100);
+    return true;
+}
+
 // disposition OPEN_EXISTING only checks that nothing else is using the file.
 static HANDLE OpenForWrite(const std::wstring& path, std::wstring& err, DWORD disposition = CREATE_ALWAYS) {
-    for (;;) {
+    for (int tries = 0;;) {
         DWORD attrs = GetFileAttributesW(path.c_str());
         if (attrs != INVALID_FILE_ATTRIBUTES && (attrs & (FILE_ATTRIBUTE_READONLY | FILE_ATTRIBUTE_HIDDEN | FILE_ATTRIBUTE_SYSTEM)))
             SetFileAttributesW(path.c_str(), FILE_ATTRIBUTE_NORMAL);
@@ -1025,6 +1056,7 @@ static HANDLE OpenForWrite(const std::wstring& path, std::wstring& err, DWORD di
         DWORD e = GetLastError();
         bool inUse = e == ERROR_SHARING_VIOLATION || e == ERROR_LOCK_VIOLATION || e == ERROR_USER_MAPPED_FILE ||
                      (e == ERROR_ACCESS_DENIED && attrs != INVALID_FILE_ATTRIBUTES);
+        if (inUse && WaitForBriefLock(tries)) continue;
         if (inUse && !g.silent) {
             std::wstring msg = L"An error occurred while trying to replace the existing file:\n" + path + L"\n\n" +
                                ErrText(e) + L"\n\nClose any programs that are using this file, then click Retry. "
@@ -1062,8 +1094,9 @@ static bool BackupBeforeWrite(InstallState& st, const std::wstring& path, std::w
         st.backupDir = dir;
     }
     std::wstring saved = st.backupDir + L"\\" + std::to_wstring(st.backups.size());
-    if (!MoveFileExW(path.c_str(), saved.c_str(), MOVEFILE_COPY_ALLOWED | MOVEFILE_REPLACE_EXISTING)) {
+    for (int tries = 0; !MoveFileExW(path.c_str(), saved.c_str(), MOVEFILE_COPY_ALLOWED | MOVEFILE_REPLACE_EXISTING);) {
         DWORD e = GetLastError();
+        if ((e == ERROR_SHARING_VIOLATION || e == ERROR_LOCK_VIOLATION || e == ERROR_ACCESS_DENIED) && WaitForBriefLock(tries)) continue;
         SetFileAttributesW(path.c_str(), attrs);
         err = L"An error occurred while trying to replace the existing file:\n" + path + L"\n\n" + ErrText(e);
         return false;
@@ -2592,6 +2625,10 @@ static int DoInstall(InstallState& st) {
         return RESULT_FAILED;
     }
     AddUninstallDirs(st, st.dir);
+    // Folders above it that setup had to create ("Vendor" in Vendor\App) go with
+    // the app too, when they are empty by then.
+    for (auto& d : st.createdDirs)
+        if (IsInside(st.dir, d) && !IEquals(d, KnownFolder(FOLDERID_UserProgramFiles))) st.uninstallDirs.insert(d);
     RemoveStaleBackups(st.dir);
     if (!CheckInstallFilesInUse(st)) {
         st.untouched = true;  // the rollback only removes the folders created above
@@ -2747,6 +2784,10 @@ static DirCheck CheckDir(std::wstring input) {
     if (!n || n >= ARRAYSIZE(full)) { r.error = L"The folder name is not valid."; return r; }
     r.dir = full;
     while (r.dir.size() > 3 && r.dir.back() == L'\\') r.dir.pop_back();
+    if (r.dir[1] == L':' && GetDriveTypeW(r.dir.substr(0, 3).c_str()) == DRIVE_NO_ROOT_DIR) {
+        r.error = L"There is no drive " + r.dir.substr(0, 2) + L" on this computer. Choose another folder.";
+        return r;
+    }
     // An update stays in its folder: installing elsewhere would point the
     // Settings > Apps entry at the new folder and leave the old one (with its
     // uninstaller) behind, removable only by hand.
@@ -3204,6 +3245,7 @@ static void RunPostInstallWhere(Pick pick) {
         if (!HasFlag(r.flags, L"postinstall") || !pick(i, r) || !ComponentsSelected(r.components) || !CheckPasses(r.check, r.file)) continue;
         std::wstring err;
         bool asUser = !HasFlag(r.flags, L"runascurrentuser");
+        AllowSetForegroundWindow(ASFW_ANY);  // it may open its window in front
         if (!Execute(r, false, asUser, err) && !g.silent) MessageBoxW(g.wnd, err.c_str(), L"Setup", MB_OK | MB_ICONERROR);
     }
 }
@@ -4099,16 +4141,56 @@ static DWORD WINAPI UninstallThread(LPVOID) {
     return 0;
 }
 
+static bool HasVisibleWindow(DWORD pid) {
+    struct Find { DWORD pid; bool found; } f = {pid, false};
+    EnumWindows([](HWND w, LPARAM lp) -> BOOL {
+        Find* q = (Find*)lp;
+        DWORD p = 0;
+        GetWindowThreadProcessId(w, &p);
+        if (p == q->pid && IsWindowVisible(w)) q->found = true;
+        return !q->found;
+    }, (LPARAM)&f);
+    return f.found;
+}
+
+static bool TakeForeground(HWND h);
+static void FocusStartedProgram(const std::wstring& exe, DWORD ms);
+
+// Whether a window of this process can be seen: not in a service or a remote
+// management session, where waiting for an answer would hang.
+static bool CanShowWindows() {
+    USEROBJECTFLAGS f = {};
+    HWINSTA s = GetProcessWindowStation();
+    return s && GetUserObjectInformationW(s, UOI_FLAGS, &f, sizeof(f), nullptr) && (f.dwFlags & WSF_VISIBLE);
+}
+
+// /PAGESTATE=<hex of UTF-8>: passed to the elevated copy by setup.switchScope().
+// The page gets it as data (JSON.parse of a string), never as script.
+static constexpr size_t kMaxPageState = 4096;  // bytes; a command line holds 32,767 characters
+static std::wstring EncodePageState(const std::wstring& json) {
+    std::wstring hex;
+    for (unsigned char c : WideToUtf8(json)) { hex += L"0123456789abcdef"[c >> 4]; hex += L"0123456789abcdef"[c & 15]; }
+    return hex;
+}
+static std::wstring DecodePageState(const std::wstring& hex) {
+    if (hex.size() % 2 || hex.size() > kMaxPageState * 2 || hex.find_first_not_of(L"0123456789abcdef") != std::wstring::npos) return L"";
+    std::string bytes;
+    auto digit = [](wchar_t c) { return c <= L'9' ? c - L'0' : c - L'a' + 10; };
+    for (size_t i = 0; i < hex.size(); i += 2) bytes += (char)(digit(hex[i]) << 4 | digit(hex[i + 1]));
+    return Utf8ToWide(bytes);
+}
+
 #ifndef SB_NO_WEBUI
 #include "stub_webui.inl"
 #else
 // Classic-only runtime: SetupBuilder uses it when a setup or uninstaller has no web UI.
 static const wchar_t kWebView2Download[] = L"https://go.microsoft.com/fwlink/p/?LinkId=2124703";
 static struct {
-    bool devTools = false, uninstallMode = false;
+    bool devTools = false, uninstallMode = false, hidden = false;
     std::wstring failReason = L"this program was built without web UI support";
 } gw;
 static bool HasWebUi() { return false; }
+static bool WebView2Available(std::wstring&) { return false; }
 static bool RunWebUi(int&) { return false; }
 #endif
 
@@ -4119,7 +4201,8 @@ struct Args {
     bool silent = false, noRun = false, help = false, nativeUi = false, webDevTools = false, confirmed = false, updateOnly = false;
     bool allUsers = false, currentUser = false, hasComponents = false, closeApps = false, allowDowngrade = false;
     bool unelevated = false;  // restarted without administrator rights (see DropElevation)
-    std::wstring dir, log, uninstallDir, inPlaceDir, components;
+    bool passive = false;
+    std::wstring dir, log, uninstallDir, inPlaceDir, components, pageState;
     DWORD waitPid = 0;
     ULONG_PTR resultHandle = 0;  // uninstaller stage 2: inherited pipe to report the result to stage 1
 };
@@ -4171,6 +4254,73 @@ static HANDLE AcquireSetupMutex(bool wait) {
     return nullptr;
 }
 
+// Brings a window of this thread to the front with the focus. Windows refuses
+// that to a program the user was not just using, such as a setup whose app
+// closed itself to be updated; sharing the input state of the window in front
+// for a moment is accepted then. Not possible over a window with more rights.
+static bool TakeForeground(HWND h) {
+    if (SetForegroundWindow(h) && GetForegroundWindow() == h) return true;
+    HWND front = GetForegroundWindow();
+    DWORD me = GetCurrentThreadId(), other = front ? GetWindowThreadProcessId(front, nullptr) : 0;
+    // Never with a window that hangs: this thread would wait for it.
+    if (other && other != me && !IsHungAppWindow(front) && AttachThreadInput(me, other, TRUE)) {
+        BringWindowToTop(h);
+        SetForegroundWindow(h);
+        AttachThreadInput(me, other, FALSE);
+    }
+    return GetForegroundWindow() == h;
+}
+
+// Windows shows the UAC prompt in front only when the program asking has the
+// focus; otherwise it just blinks in the taskbar. A setup that asks before it
+// has a window therefore owns an invisible one meanwhile.
+struct PromptOwner {
+    HWND h;
+    PromptOwner() {
+        h = CreateWindowExW(WS_EX_TOOLWINDOW | WS_EX_LAYERED, L"STATIC", g.appName.c_str(), WS_POPUP, GetSystemMetrics(SM_CXSCREEN) / 2,
+                            GetSystemMetrics(SM_CYSCREEN) / 2, 1, 1, nullptr, nullptr, g.inst, nullptr);
+        if (!h) return;
+        SetLayeredWindowAttributes(h, 0, 0, LWA_ALPHA);
+        ShowWindow(h, SW_SHOW);
+        TakeForeground(h);
+    }
+    ~PromptOwner() { Close(); }
+    void Close() { if (h) DestroyWindow(h); h = nullptr; }
+    // Passes the focus on to the program that was started, and goes. It must not
+    // stay while setup waits for that program: a window whose thread handles no
+    // messages holds up other programs.
+    void HandOver(HANDLE process) {
+        DWORD pid = GetProcessId(process);
+        for (ULONGLONG end = GetTickCount64() + 10000; h && GetTickCount64() < end && !HasVisibleWindow(pid);) {
+            AllowSetForegroundWindow(pid);  // ends with the next input, so repeated
+            if (MsgWaitForMultipleObjects(1, &process, FALSE, 100, QS_ALLINPUT) == WAIT_OBJECT_0) break;  // it has ended
+            MSG m;
+            while (PeekMessageW(&m, nullptr, 0, 0, PM_REMOVE)) DispatchMessageW(&m);
+        }
+        Close();
+    }
+};
+
+// Waits (up to ms) for the window of a program setup just started, and gives
+// it the focus, which Windows otherwise leaves where it is. Call this while
+// setup is still in front.
+static void FocusStartedProgram(const std::wstring& exe, DWORD ms) {
+    struct Find { const std::wstring& exe; HWND h; } f = {exe, nullptr};
+    for (ULONGLONG end = GetTickCount64() + ms; !f.h && GetTickCount64() < end; Sleep(50))
+        EnumWindows([](HWND w, LPARAM lp) -> BOOL {
+            Find* q = (Find*)lp;
+            DWORD pid = 0;
+            if (!IsWindowVisible(w) || GetWindow(w, GW_OWNER) || !GetWindowThreadProcessId(w, &pid)) return TRUE;
+            HANDLE p = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, FALSE, pid);
+            wchar_t path[MAX_PATH * 2];
+            DWORD n = ARRAYSIZE(path);
+            if (p && QueryFullProcessImageNameW(p, 0, path, &n) && IEquals(path, q->exe)) q->h = w;
+            if (p) CloseHandle(p);
+            return !q->h;
+        }, (LPARAM)&f);
+    if (f.h) SetForegroundWindow(f.h);
+}
+
 // ---- Install scope and elevation --------------------------------------------
 // Starts this program again with administrator rights and the same arguments
 // (plus extra), waits for it and returns its exit code; -2 if the user declined
@@ -4183,8 +4333,10 @@ static int RelaunchElevated(const std::wstring& extra) {
         CloseHandle(g_log);
         g_log = INVALID_HANDLE_VALUE;
     }
+    PromptOwner owner;
     SHELLEXECUTEINFOW sei = {sizeof(sei)};
     sei.fMask = SEE_MASK_NOCLOSEPROCESS | SEE_MASK_NOASYNC | SEE_MASK_FLAG_NO_UI;
+    sei.hwnd = owner.h;
     sei.lpVerb = L"runas";
     sei.lpFile = g.exePath.c_str();
     sei.lpParameters = params.c_str();
@@ -4193,6 +4345,7 @@ static int RelaunchElevated(const std::wstring& extra) {
     if (!ShellExecuteExW(&sei)) return GetLastError() == ERROR_CANCELLED ? -2 : -1;
     DWORD code = 1;
     if (sei.hProcess) {
+        owner.HandOver(sei.hProcess);
         WaitForSingleObject(sei.hProcess, INFINITE);
         GetExitCodeProcess(sei.hProcess, &code);
         CloseHandle(sei.hProcess);
@@ -4299,6 +4452,20 @@ static int AskScope(bool preferGlobal) {
     return pressed == 101 ? 1 : pressed == 102 ? 2 : 0;
 }
 
+// CustomUISilent=yes: the page also runs, hidden, with /S and /P, and decides
+// itself what to do and whether to show the window (setup.show()).
+static bool PageRunsSilently(const Args& a) {
+    return HasWebUi() && cfg.GetBool(L"CustomUISilent", false) && !(a.nativeUi && cfg.GetBool(L"CustomUIFallback", true));
+}
+
+// CustomUIAsksScope=yes: the page asks who to install for instead of AskScope.
+// Not when the classic wizard will be shown, which cannot ask.
+static bool PageAsksScope(const Args& a) {
+    std::wstring version;
+    return HasWebUi() && cfg.GetBool(L"CustomUIAsksScope", false) && !(a.nativeUi && cfg.GetBool(L"CustomUIFallback", true)) &&
+           (!g.silent || PageRunsSilently(a)) && WebView2Available(version);
+}
+
 // Decides whether to install for all users (g.admin), restarting elevated when
 // needed. Returns -1 to continue in this process, otherwise the exit code.
 static int ChooseScope(const Args& a) {
@@ -4308,11 +4475,17 @@ static int ChooseScope(const Args& a) {
     bool preferGlobal = scope == L"preferglobal";
     std::wstring title = L"Setup - " + g.appName;
     bool fromDialog = false, want;
-    if (a.allUsers || a.currentUser) {
+    // DropElevation adds /CURRENTUSER itself; the page may still ask then.
+    if (a.allUsers || (a.currentUser && !(a.unelevated && PageAsksScope(a)))) {
         want = a.allUsers;
     } else if (InstalledIn(HKEY_LOCAL_MACHINE) != InstalledIn(HKEY_CURRENT_USER)) {
         want = InstalledIn(HKEY_LOCAL_MACHINE);  // update the existing installation where it is
         Log(std::wstring(L"Existing installation found for ") + (want ? L"all users" : L"the current user"));
+    } else if (PageAsksScope(a)) {
+        Log(L"Install scope: the page decides (starting with the current user)");
+        g.canSwitchScope = true;
+        g.admin = false;
+        return -1;
     } else if (!g.silent) {
         fromDialog = true;
         int r = AskScope(preferGlobal);
@@ -4653,7 +4826,8 @@ static Args ParseArgs() {
         else if (IEquals(s, L"/CONFIRMED")) a.confirmed = true;
         else if (IEquals(s, L"/CLOSEAPPS")) a.closeApps = true;
         else if (IEquals(s, L"/ALLOWDOWNGRADE")) a.allowDowngrade = true;
-        else if (IEquals(s, L"/P")) a.silent = true;  // NSIS "passive" (no prompts)
+        else if (IEquals(s, L"/P")) a.silent = a.passive = true;  // NSIS "passive" (no prompts)
+        else if (value(L"/PAGESTATE=", a.pageState)) {}  // see setup.switchScope()
         else if (IEquals(s, L"/?") || IEquals(s, L"/HELP") || IEquals(s, L"-h") || IEquals(s, L"--help")) a.help = true;
         else if (value(L"/DIR=", a.dir) || value(L"/D=", a.dir)) {}
         else if (value(L"/LOG=", a.log)) {}
@@ -4733,6 +4907,9 @@ int WINAPI wWinMain(HINSTANCE inst, HINSTANCE, PWSTR, int show) {
 
     Args a = ParseArgs();
     g.silent = a.silent;
+    g.passive = a.passive;
+    g.updateOnly = a.updateOnly;
+    g.pageState = DecodePageState(a.pageState);
     g_closeApps = a.closeApps;
     g.noRun = a.noRun;
     InitializeCriticalSection(&g_logCs);
@@ -4774,6 +4951,7 @@ int WINAPI wWinMain(HINSTANCE inst, HINSTANCE, PWSTR, int show) {
         MessageBoxW(nullptr,
                     L"Usage: setup.exe [options]\n\n"
                     L"/S, /SILENT, /VERYSILENT\tInstall without any user interface\n"
+                    L"/P\t\t\tThe same; a web UI may show its progress\n"
                     L"/DIR=\"path\"\t\tInstall to the given folder\n"
                     L"/NORUN\t\t\tDo not run any post-install programs\n"
                     L"/LOG=\"file\"\t\tWrite a log of the installation\n"
@@ -4831,7 +5009,10 @@ int WINAPI wWinMain(HINSTANCE inst, HINSTANCE, PWSTR, int show) {
         // /UPDATE: only update an existing installation, never install fresh.
         // Installed = a Settings > Apps entry whose folder exists, or uninstall.dat
         // in the target folder (for setups without the Apps entry).
-        if (a.updateOnly && prev.empty() && !Exists(g.installDir + L"\\uninstall.dat")) {
+        // A page that runs silently decides itself: it may take over an older
+        // installation that another installer made (setup.info.update).
+        bool pageSilent = g.silent && PageRunsSilently(a);
+        if (a.updateOnly && !pageSilent && prev.empty() && !Exists(g.installDir + L"\\uninstall.dat")) {
             Log(L"/UPDATE: " + g.appName + L" is not installed, so there is nothing to update. Exit code: " +
                 std::to_wstring(kExitNotInstalled));
             if (!g.silent)
@@ -4860,16 +5041,24 @@ int WINAPI wWinMain(HINSTANCE inst, HINSTANCE, PWSTR, int show) {
         WaitForPid(a.waitPid);
 
         bool fallback = cfg.GetBool(L"CustomUIFallback", true);
-        if (g.silent) {
+        if (g.silent && !pageSilent) {
             rc = RunSilent();
         } else if (!HasWebUi() || (a.nativeUi && fallback)) {
             rc = RunWizard(show);
         } else {
             gw.devTools = a.webDevTools;
+            gw.hidden = g.silent;
             if (!RunWebUi(rc)) {
-                if (fallback) {
+                if (fallback && g.silent) {
+                    Log(L"Installing without the page.");
+                    bool installed = !prev.empty() || Exists(g.installDir + L"\\uninstall.dat");
+                    rc = a.updateOnly && !installed ? kExitNotInstalled : RunSilent();
+                } else if (fallback) {
                     Log(L"Falling back to the classic wizard.");
                     rc = RunWizard(show);
+                } else if (!CanShowWindows()) {
+                    Log(L"The page is required (CustomUIFallback=no); nothing was installed.");
+                    rc = 1;
                 } else {
                     std::wstring m = L"This setup program could not display its user interface because " + gw.failReason +
                                      L".\n\nSetup requires the Microsoft Edge WebView2 Runtime. Would you like to download it now?";

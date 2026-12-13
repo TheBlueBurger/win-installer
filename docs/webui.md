@@ -6,6 +6,9 @@ wizard. Setup hosts the page in **Microsoft Edge WebView2** and exposes a
 wizard uses. All install logic is unchanged: extraction, shortcuts, the
 Settings > Apps entry, rollback and the uninstaller.
 
+For a Tauri app, see [tauri.md](tauri.md): a complete page that also runs for the
+app's own updates.
+
 ## Enabling it
 
 In the project file (or the **Web UI** tab in SetupBuilder):
@@ -44,7 +47,8 @@ CustomUIFallback=yes            ; yes: use the classic UI if WebView2 is unavail
   Messages to setup are accepted only from `https://setup.local/`.
 * `window.setup` exists only in the top-level page, not in frames, and frames
   can only show pages from the folder (or `about:blank`).
-* Silent installs (`/S`) never show any UI.
+* Silent installs (`/S`, `/P`) never show any UI, unless the page is allowed to
+  run in them: see [Silent installs](#silent-installs).
 * WebView2 asks for `favicon.ico`, so `/LOG` shows `Web UI: file not found:
   favicon.ico` unless the folder has one. That line is harmless. To avoid it,
   add `<link rel="icon" href="data:,">` to the page.
@@ -61,7 +65,7 @@ falls back to the classic wizard, or shows an error if the fallback is disabled.
 
 | Property | Description |
 |---|---|
-| `apiVersion` | `3` (2.7.2 and later; `2` before, without `installed` and `canRetry`) |
+| `apiVersion` | `4` (2.8.0 and later). `3` (2.7.2) has no silent pages, `show`, `switchScope` or `asUser`; `2` also lacks `installed` and `canRetry` |
 | `mode` | `"install"` or `"uninstall"` |
 | `appName`, `appVersion`, `publisher`, `url` | From the project |
 | `installDir` | Suggested folder: `/DIR=`, else the previous installation's folder, else `defaultDir` |
@@ -78,6 +82,10 @@ falls back to the classic wizard, or shows an error if the fallback is disabled.
 | `components` | `[{ name, text, checked, installed, fixed, size, sizeText }]`, from `[Components]`. `checked` is the remembered selection on an update, else the default (so a component added since the last install is checked unless it is `unchecked`). `installed` is true when the existing installation has it. `fixed` ones cannot be cleared. `requiredBytes` assumes the `checked` ones |
 | `admin`, `elevated` | All-users install / running elevated |
 | `scope` | `"global"` (all users) or `"user"`. With `InstallScope=preferuser` or `preferglobal`, setup asks before the page opens |
+| `canSwitchScope`, `preferredScope` | Whether the page should ask who to install for, and the choice to start with (`"user"` or `"global"`, from `InstallScope`). See [below](#asking-who-to-install-for) |
+| `unattended` | `null`, or `"silent"` (`/S`) or `"passive"` (`/P`) when the page was started without a window. See [below](#silent-installs) |
+| `update` | `true` with `/UPDATE` |
+| `state` | What the page passed to `switchScope()`, in the copy with administrator rights; else `null` |
 | `uninstaller`, `appsList` | Whether uninstall.exe and the Settings > Apps entry are created |
 | `wizardColor` | `"#RRGGBB"` from `WizardColor` |
 
@@ -90,7 +98,9 @@ falls back to the classic wizard, or shows an error if the fallback is disabled.
 | `setup.install({ dir, tasks, components })` | Starts installing. `tasks` is an array of task ids to perform, `components` an array of component names to install; the `fixed` components are always added (omit either for the defaults). Resolves `{ ok: true, dir }` or `{ ok: false, error }`, also while installing or after it finished. If the user cancels in the files-in-use dialog, the `done` event has `canRetry: true` and `install()` may be called again |
 | `setup.cancel()` | During installation: requests cancellation and rollback. Resolves `{ cancelling }` (`false` once past the point of no return) |
 | `setup.finish({ run })` | After installation: runs the post-install programs whose ids are in `run` (omit for the defaults), then closes setup |
-| `setup.close()` | Closes setup (rejects while installing; call `cancel()` first) |
+| `setup.close({ exitCode })` | Closes setup (rejects while installing; call `cancel()` first). `exitCode` is optional: by default 0 after a successful installation, 1 after a failed one, else 2 |
+| `setup.show()` | Shows the window of a page that runs in a silent install. `true` if it is visible, `false` where nobody could see it (a service, remote management) |
+| `setup.switchScope('global', state)` | Installs for all users: asks for administrator rights and continues in a new window. See [below](#asking-who-to-install-for) |
 | `setup.uninstall()` | Uninstaller only: runs `[UninstallRun]`, removes the installed files, shortcuts, folders and the Settings > Apps entry. Progress events follow; resolves `{ ok: true }` once started, or `{ ok: false, error }` (for example while it is already running) |
 | `setup.openUrl(url)` | Opens an `http(s):` or `mailto:` link in the default browser |
 | `setup.log(message)` | Writes a line to the `/LOG` file |
@@ -157,6 +167,7 @@ setup.on('done', async (r) => {
 | `capture` | `false` | Capture stdout + stderr into `output` (implies waiting; up to 4 MB) |
 | `timeout` | none | Milliseconds to wait; with `capture` the program is terminated when it expires (`timedOut: true`) |
 | `elevate` | `false` | Run as administrator (UAC prompt unless setup is already elevated); cannot be combined with `capture` |
+| `asUser` | `false` | In a setup with administrator rights, run the program without them, as the signed-in user; it fails rather than run with them. Use it for programs in folders users can change. Cannot be combined with `elevate` or `capture` |
 
 Commands run on a background thread, so the page stays responsive. For example:
 
@@ -192,6 +203,73 @@ The page confirms with the user, may run any preparation through `exec` /
 * Closing the window before `uninstall()` simply exits; while removal runs it
   cannot be cancelled. `uninstall.exe /S` stays silent and never shows the page.
 * `{app}` refers to the installation being removed.
+
+## Silent installs
+
+By default `/S` and `/P` install without the page. With `CustomUISilent=yes` the
+page runs in them too, without a window, and takes all the decisions. That
+suits pages that do more than install, such as removing the copy that another
+installer made.
+
+```js
+if (info.unattended) {                          // "silent" (/S) or "passive" (/P)
+  if (info.update && !info.installed) return setup.close({ exitCode: 3 });
+  if (info.unattended === 'passive') await setup.show();   // show the progress
+  setup.on('done', (r) => r.success ? setup.finish() : setup.close({ exitCode: 1 }));
+  await setup.install({ dir: info.installDir });
+}
+```
+
+* Nothing happens by itself: the page must call `install()`, and then
+  `finish()` or `close()`.
+* A hidden page that does nothing for 2 minutes is closed, because nobody can
+  see that it is stuck (after an error in its script, say):
+  - Every `setup.*` call starts the 2 minutes again, and so does the end of the
+    installation or of a program started with `setup.exec()`. The time while
+    those run, or while Windows asks for permission, does not count.
+  - Waiting in the page itself does count. If it may wait longer, for a
+    `fetch()` or a timer, call `setup.log()` now and then.
+  - The exit code is 1, or 0 if the app was installed and only `finish()` is
+    missing. The programs in `[Run]` are not started then.
+  - After `setup.show()` there is no limit.
+* `setup.show()` shows the window, although the user asked for no UI. Do that
+  when only a person can go on: a question, or a permission prompt. From then
+  on setup also shows its own messages, such as files in use. A script that runs
+  `/S` then waits for an answer.
+* With `/UPDATE`, setup does not exit with code 3 itself when the app is not
+  installed: the page decides (`info.update`, `info.installed`).
+* An older version over a newer one is still refused first (exit code 4).
+* Timers run slower in a hidden page, and animation frames do not run.
+* Without WebView2 setup installs without the page. With `CustomUIFallback=no`
+  it says that WebView2 is required, or exits with 1 where nobody could see that.
+* The uninstaller's `/S` never runs a page.
+
+## Asking who to install for
+
+With `InstallScope=preferuser` or `preferglobal`, setup normally asks in a
+Windows dialog before the page opens. With `CustomUIAsksScope=yes` the page
+asks: it starts for the current user, with `info.canSwitchScope` set to `true`.
+(It is `false` when there is nothing to ask: the app is installed already, or
+`/ALLUSERS` or `/CURRENTUSER` was given.)
+
+```js
+if (choice === 'global' && info.scope !== 'global') {
+  const r = await setup.switchScope('global', { dir, tasks });
+  // Only reached if that failed: { ok: false, declined, error }
+  if (r.declined) showChoiceAgain();
+}
+```
+
+Windows asks for permission. When it is given, this window disappears and setup
+starts again with administrator rights. The page there finds `info.scope`
+`"global"` and what you passed as `info.state` (JSON, up to 4 KB), so it can go
+straight on to `install()`. The first setup waits, and returns its exit code.
+
+* Check `info.state` like any input. It arrives on the command line.
+* Use `setup.expand('{pf}\\MyApp')` to show the folder for all users beforehand:
+  `{autopf}` is still the user's.
+* The page in that window runs in a browser process without administrator
+  rights: Edge drops them itself. `setup.*` calls have them.
 
 ## Events
 

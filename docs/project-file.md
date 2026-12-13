@@ -57,6 +57,8 @@ Errors are reported with their line number, for example
 | `UninstallCustomUI` | | Folder containing `index.html`: a custom uninstaller UI |
 | `UninstallCustomUISize` | `CustomUISize` | Uninstaller window size |
 | `CustomUIFallback` | `yes` | `yes`: use the classic UI when WebView2 is unavailable. `no`: tell the user WebView2 is required and offer to download it |
+| `CustomUISilent` | `no` | `yes`: the installer page also runs with `/S` and `/P`, hidden, and decides what to do. See [Silent installs](webui.md#silent-installs) |
+| `CustomUIAsksScope` | `no` | `yes`: the installer page asks who to install for, instead of a Windows dialog. Needs `InstallScope=preferuser` or `preferglobal`. See [Asking who to install for](webui.md#asking-who-to-install-for) |
 
 Boolean values accept `yes`/`no`, `true`/`false` or `1`/`0`.
 
@@ -95,6 +97,8 @@ With `preferuser` and `preferglobal`:
   `/CURRENTUSER`.
 - `{autopf}` and `{autoappdata}` follow the choice. `DefaultDirName` defaults
   to `{autopf}\<AppName>`.
+- With `CustomUIAsksScope=yes`, a web installer page asks instead of the
+  Windows dialog ([webui.md](webui.md#asking-who-to-install-for)).
 - When all users is chosen, setup restarts itself with administrator rights,
   then waits for that copy and returns its exit code.
 

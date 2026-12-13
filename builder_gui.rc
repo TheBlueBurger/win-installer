@@ -248,8 +248,10 @@ BEGIN
     LTEXT           "pixels (default: same as the installer)", -1, 175, 125, 200, 9
     CONTROL         "Fall &back to the classic UI when WebView2 is not available", IDC_WEBUI_FALLBACK, "Button", BS_AUTOCHECKBOX | WS_TABSTOP, 10, 147, 420, 10
     LTEXT           "Otherwise setup says the WebView2 Runtime is required and offers to download it.", -1, 22, 158, 410, 9
-    LTEXT           "Pages can also run commands, expand {app}-style paths and delete leftover data (setup.exec, setup.expand, setup.deletePath).", -1, 10, 172, 425, 9
-    LTEXT           "Test with /WEBDEVTOOLS (F12) or /NATIVEUI. API: docs\\webui.md. Examples: example\\webui and example\\uninstallui.", -1, 10, 185, 425, 9
+    CONTROL         "&Run the installer page in silent installs too (/S, /P): hidden, until it calls setup.show()", IDC_WEBUI_SILENT, "Button", BS_AUTOCHECKBOX | WS_TABSTOP, 10, 171, 425, 10
+    CONTROL         "The installer page as&ks who to install for (with setup.switchScope) instead of a Windows dialog", IDC_WEBUI_SCOPE, "Button", BS_AUTOCHECKBOX | WS_TABSTOP, 10, 184, 425, 10
+    LTEXT           "Pages can also run commands, expand {app}-style paths and delete leftover data (setup.exec, setup.expand, setup.deletePath).", -1, 10, 200, 425, 9
+    LTEXT           "Test with /WEBDEVTOOLS (F12) or /NATIVEUI. API: docs\\webui.md. Examples: example\\webui and example\\uninstallui.", -1, 10, 212, 425, 9
 END
 
 // ---------------------------------------------------------------------------
@@ -458,8 +460,8 @@ END
 
 // ---------------------------------------------------------------------------
 VS_VERSION_INFO VERSIONINFO
- FILEVERSION 2,7,2,0
- PRODUCTVERSION 2,7,2,0
+ FILEVERSION 2,8,0,0
+ PRODUCTVERSION 2,8,0,0
  FILEFLAGSMASK VS_FFI_FILEFLAGSMASK
  FILEOS VOS_NT_WINDOWS32
  FILETYPE VFT_APP
@@ -469,8 +471,8 @@ BEGIN
         BLOCK "040904b0"
         BEGIN
             VALUE "FileDescription", "SetupBuilder"
-            VALUE "FileVersion", "2.7.2.0"
-            VALUE "ProductVersion", "2.7.2.0"
+            VALUE "FileVersion", "2.8.0.0"
+            VALUE "ProductVersion", "2.8.0.0"
             VALUE "ProductName", "SetupBuilder"
             VALUE "OriginalFilename", "SetupBuilder.exe"
         END

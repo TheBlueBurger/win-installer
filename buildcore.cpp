@@ -32,7 +32,7 @@ const wchar_t* const kSetupKeys[] = {
     L"AppId", L"AppName", L"AppVersion", L"AppPublisher", L"AppCopyright", L"AppURL", L"DefaultDirName",
     L"InstallScope", L"PrivilegesRequired", L"MinVersion", L"AddToPath", L"OutputFile", L"LicenseFile", L"InfoBeforeFile", L"SetupIcon", L"WizardColor",
     L"Compression", L"Lzma2Level", L"Lzma2Dictionary", L"DiskSliceSize", L"HardLinks", L"Uninstaller", L"CreateUninstallRegKey", L"AllowChangeDir",
-    L"UseCustomUI", L"CustomUI", L"CustomUIFallback", L"CustomUISize", L"UninstallCustomUI", L"UninstallCustomUISize"};
+    L"UseCustomUI", L"CustomUI", L"CustomUIFallback", L"CustomUISilent", L"CustomUIAsksScope", L"CustomUISize", L"UninstallCustomUI", L"UninstallCustomUISize"};
 const size_t kSetupKeyCount = sizeof(kSetupKeys) / sizeof(kSetupKeys[0]);
 
 // ===========================================================================
@@ -1785,7 +1785,8 @@ BuildResult Build(const Project& p, const std::wstring& outputOverride, const Bu
             Fail(L"%s: CustomUISize must look like 720x480 (320x240 to 3840x2160)", at(L"CustomUISize").c_str());
         cfg.values[L"CustomUISize"] = std::to_wstring(uw) + L"x" + std::to_wstring(uh);
     }
-    for (auto* key : {L"Uninstaller", L"CreateUninstallRegKey", L"AllowChangeDir", L"UseCustomUI", L"CustomUIFallback", L"HardLinks"}) {
+    for (auto* key : {L"Uninstaller", L"CreateUninstallRegKey", L"AllowChangeDir", L"UseCustomUI", L"CustomUIFallback", L"HardLinks", L"CustomUISilent",
+                      L"CustomUIAsksScope"}) {
         std::wstring v = Lower(p.Get(key, L"yes"));
         if (v != L"yes" && v != L"no" && v != L"true" && v != L"false" && v != L"1" && v != L"0")
             Fail(L"%s: %s must be yes or no", at(key).c_str(), key);
@@ -1807,6 +1808,9 @@ BuildResult Build(const Project& p, const std::wstring& outputOverride, const Bu
         log(L"Note: the Apps list entry needs the uninstaller, so it will not be created (Uninstaller=no)");
     cfg.values[L"AllowChangeDir"] = p.Get(L"AllowChangeDir", L"yes");
     cfg.values[L"CustomUIFallback"] = p.Get(L"CustomUIFallback", L"yes");
+    for (auto* key : {L"CustomUISilent", L"CustomUIAsksScope"}) cfg.values[key] = p.Get(key, L"no");
+    if (cfg.GetBool(L"CustomUIAsksScope", false) && scope != L"preferuser" && scope != L"preferglobal")
+        Fail(L"%s: CustomUIAsksScope needs InstallScope=preferuser or preferglobal", at(L"CustomUIAsksScope").c_str());
     if (!color.empty()) cfg.values[L"WizardColor"] = color;
 
     std::wstring output = outputOverride.empty() ? OutputPath(p) : FullPath(L"", outputOverride);
@@ -2169,6 +2173,10 @@ BuildResult Build(const Project& p, const std::wstring& outputOverride, const Bu
     if (!webEnabled && (!p.Get(L"CustomUI").empty() || !p.Get(L"UninstallCustomUI").empty()))
         log(L"Web UI is turned off (UseCustomUI=no): CustomUI and UninstallCustomUI are ignored");
     bool installerWeb = webEnabled && !p.Get(L"CustomUI").empty();
+    if (!installerWeb)
+        for (auto* key : {L"CustomUISilent", L"CustomUIAsksScope"})
+            if (cfg.GetBool(key, false)) log(std::wstring(L"Warning: ") + key + L" has no effect without an installer web UI (CustomUI)");
+    if (installerWeb && cfg.GetBool(L"CustomUISilent", false)) log(L"The page also runs with /S and /P (CustomUISilent=yes)");
     if (installerWeb) res.push_back({RT_RCDATA, kResWebUi, packWebUi(L"CustomUI", L"Installer")});
     std::vector<BYTE> uninstallUi;
     if (webEnabled && !p.Get(L"UninstallCustomUI").empty()) {

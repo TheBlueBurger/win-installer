@@ -231,7 +231,14 @@ users can write to, so the stub guards against these:
   (`GetMappedFileName`), not by path: a file swapped after the UAC prompt is
   never copied and run.
 - **Elevated web UIs** ignore the `WEBVIEW2_*` environment variables, and
-  frames may only show setup's own pages.
+  frames may only show setup's own pages. The browser itself drops
+  administrator rights when an elevated setup starts it, and needs its data
+  folder, so that one folder is open to the user as well; setup trusts nothing
+  in it. This also means that the page is only as safe as the user's own
+  session: a program of the same user could tamper with that browser.
+- **`/PAGESTATE`** (`setup.switchScope`) comes from a process without
+  administrator rights. It is limited to 4 KB of hex, and reaches the page as a
+  string for `JSON.parse`, never as script.
 - **The setup mutex** of an all-users installation is `Global\` and created
   with an administrators-only security descriptor; one someone else created
   first is ignored.
@@ -403,7 +410,16 @@ stages:
   while the window was hidden). If WebView2 is missing, or the page fails to
   load within 20 seconds, setup falls back to the classic UI, or reports an
   error when the fallback is disabled.
-- **Temporary data:** WebView2's user-data folder is created in `%TEMP%` and
+- **Silent installs** (`CustomUISilent`): the page runs in a window that is never
+  shown, until `setup.show()`. A hidden page that does nothing for two minutes is
+  closed (`kIdleTimer`).
+- **Focus:** Windows opens the UAC prompt in front only for a program that has the
+  focus, and does not let a program take it from another. So setup takes it
+  before asking (`TakeForeground`, `PromptOwner`), the first window stays until
+  the elevated copy's is there, and `finish()` waits for the app's window
+  (`FocusStartedProgram`).
+- **Temporary data:** WebView2's user-data folder is created in `%TEMP%` (elevated:
+  the Windows temp folder) and
   deleted on exit. Folders left behind by crashed setups are deleted on the
   next start.
 
