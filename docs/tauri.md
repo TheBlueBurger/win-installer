@@ -105,6 +105,93 @@ of the entry. Leave the `-msi` entry on the MSI if you want to keep those copies
 > Authenticode first (SetupBuilder does that while building), because it changes
 > the file.
 
+### With GitHub Actions and tauri-action
+
+[`tauri-action`](https://github.com/tauri-apps/tauri-action) builds and uploads only the
+installers that Tauri makes, and fails when there are none. So leave macOS and Linux to it,
+take Windows out of its matrix, and build Windows in a job of its own:
+
+```yaml
+jobs:
+  release:                  # tauri-action for macOS and Linux
+    # ...
+      - uses: tauri-apps/tauri-action@v1
+        with:
+          tagName: v__VERSION__
+          releaseDraft: true
+
+  windows:
+    needs: release          # after the others, see below
+    runs-on: windows-latest
+    permissions:
+      contents: write
+    outputs:
+      tag: ${{ steps.setup.outputs.tag }}
+    env:
+      GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+    steps:
+      - uses: actions/checkout@v5
+      - uses: actions/setup-node@v5
+        with:
+          node-version: lts/*
+      - uses: dtolnay/rust-toolchain@stable
+      - run: npm ci
+      - run: npm run tauri build -- --no-bundle
+
+      - name: Install SetupBuilder
+        shell: pwsh
+        run: |
+          gh release download -R TheBlueBurger/win-installer -p SetupBuilderSetup.exe -D "$env:RUNNER_TEMP\sb"
+          if ($LASTEXITCODE) { throw 'Downloading SetupBuilder failed.' }
+          $p = Start-Process "$env:RUNNER_TEMP\sb\SetupBuilderSetup.exe" -ArgumentList '/S', '/NORUN' -Wait -PassThru
+          if ($p.ExitCode) { throw "Installing SetupBuilder failed ($($p.ExitCode))." }
+
+      - name: Build and sign the setup, and add it to the release
+        id: setup
+        shell: pwsh
+        env:
+          TAURI_SIGNING_PRIVATE_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
+          TAURI_SIGNING_PRIVATE_KEY_PASSWORD: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY_PASSWORD }}
+        run: |
+          $exe = 'src-tauri\target\release\myapp.exe'
+          $tag = 'v' + (Get-Item $exe).VersionInfo.ProductVersion
+          gh release download $tag -p latest.json -D "$env:RUNNER_TEMP\others"
+          if ($LASTEXITCODE) { throw "The release $tag has no latest.json." }
+          .\installer\build.ps1 -Exe $exe -Merge "$env:RUNNER_TEMP\others\latest.json" `
+            -BaseUrl "https://github.com/$env:GITHUB_REPOSITORY/releases/download/$tag"
+          $setup = Get-Item installer\Output\*_x64-setup.exe
+          gh release upload $tag $setup.FullName installer\Output\latest.json --clobber
+          if ($LASTEXITCODE) { throw 'Uploading failed.' }
+          "tag=$tag" >> $env:GITHUB_OUTPUT
+
+  publish:                  # optional: without it, publish the draft yourself
+    needs: [release, windows]
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - run: gh release edit "${{ needs.windows.outputs.tag }}" --draft=false -R "$GITHUB_REPOSITORY"
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+```
+
+- **`latest.json`** is one file in the release, with an entry per platform. Every
+  `tauri-action` job downloads it, adds its own entries and uploads it again.
+  `-Merge` does the same for Windows and keeps the other entries. It must not run at
+  the same time as the others, or one could undo the other's change: hence
+  `needs: release`.
+- **macOS and Linux can undo each other's entries too** when their jobs end at the same
+  time. Add `max-parallel: 1` under `strategy:` in the `release` job, so they run one by one.
+- **If Windows fails to build,** the release is still a draft. Nobody sees it, and
+  installed copies keep looking at the last published release. Fix it and use
+  **Re-run failed jobs**. Without `releaseDraft: true`, there would be a public
+  release that has nothing for Windows.
+- **For Windows only,** leave out `release` and `-Merge`, and create the draft with
+  `gh release create $tag --draft` before the upload.
+- Name a version after `gh release download` (`v2.8.2`, say) to always build with the
+  same SetupBuilder.
+- Add `installer/bin/` and `installer/Output/` to `.gitignore`.
+
 ## Copies from Tauri's installers
 
 Setup does not see those as installed: they are registered under other names in
