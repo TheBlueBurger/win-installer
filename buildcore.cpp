@@ -16,7 +16,16 @@
 #include <thread>
 // LZMA SDK (deps\lzma\C, public domain), linked statically (build.cmd)
 #include "Lzma2Enc.h"
-#include "Lzma2Dec.h"
+#include "lzmatools.h"
+
+// Parts of the SDK's LZMA encoder that Lzma2Enc.c uses as well (no header declares them).
+extern "C" {
+SRes LzmaEnc_MemPrepare(CLzmaEncHandle p, const Byte* src, SizeT srcLen, UInt32 keepWindowSize, ISzAllocPtr alloc, ISzAllocPtr allocBig);
+SRes LzmaEnc_CodeOneMemBlock(CLzmaEncHandle p, BoolInt reInit, Byte* dest, size_t* destLen, UInt32 desiredPackSize, UInt32* unpackSize);
+void LzmaEnc_Finish(CLzmaEncHandle p);
+void LzmaEnc_SaveState(CLzmaEncHandle p);
+void LzmaEnc_RestoreState(CLzmaEncHandle p);
+}
 
 #pragma comment(lib, "cabinet.lib")
 #pragma comment(lib, "bcrypt.lib")
@@ -1344,7 +1353,82 @@ struct PackInfo {
     bool target = false;
 };
 
-static void TarAddFile(PayloadWriter& w, const FileItem& f, const PackInfo& pk, const BuildCallbacks& cb) {
+static const ISzAlloc kToolAlloc = {ToolAlloc, ToolFree};
+
+// The part of a program to put through the x86 filter (see lzmatools.h): its
+// largest code section, if a sample of it compresses better that way (.NET
+// code, say, does not). `code` receives the filtered bytes.
+static bool FilterCode(HANDLE h, ULONGLONG fileSize, ULONGLONG& offset, std::vector<BYTE>& code) {
+    constexpr DWORD kMaxCode = 512u << 20;
+    constexpr size_t kSample = 1u << 20;
+    auto readAt = [&](ULONGLONG off, void* p, DWORD n) {
+        LARGE_INTEGER pos;
+        pos.QuadPart = (LONGLONG)off;
+        DWORD got = 0;
+        return SetFilePointerEx(h, pos, nullptr, FILE_BEGIN) && ReadFile(h, p, n, &got, nullptr) && got == n;
+    };
+    IMAGE_DOS_HEADER dos;
+    struct { DWORD signature; IMAGE_FILE_HEADER file; } nt;
+    if (fileSize < 4096 || !readAt(0, &dos, sizeof(dos)) || dos.e_magic != IMAGE_DOS_SIGNATURE || dos.e_lfanew < 0 ||
+        !readAt((ULONGLONG)dos.e_lfanew, &nt, sizeof(nt)) || nt.signature != IMAGE_NT_SIGNATURE ||
+        (nt.file.Machine != IMAGE_FILE_MACHINE_AMD64 && nt.file.Machine != IMAGE_FILE_MACHINE_I386))
+        return false;
+    IMAGE_SECTION_HEADER best = {};
+    for (unsigned i = 0; i < nt.file.NumberOfSections; ++i) {
+        IMAGE_SECTION_HEADER s;
+        if (!readAt((ULONGLONG)dos.e_lfanew + sizeof(nt) + nt.file.SizeOfOptionalHeader + i * sizeof(s), &s, sizeof(s))) return false;
+        if ((s.Characteristics & IMAGE_SCN_MEM_EXECUTE) && s.SizeOfRawData > best.SizeOfRawData &&
+            (ULONGLONG)s.PointerToRawData + s.SizeOfRawData <= fileSize)
+            best = s;
+    }
+    if (best.SizeOfRawData < 4096 || best.SizeOfRawData > kMaxCode) return false;
+    std::vector<BYTE> raw(best.SizeOfRawData);
+    if (!readAt(best.PointerToRawData, raw.data(), best.SizeOfRawData)) return false;
+    code = raw;
+    UInt32 state = Z7_BRANCH_CONV_ST_X86_STATE_INIT_VAL;
+    z7_BranchConvSt_X86_Enc(code.data(), code.size(), 0, &state);
+
+    auto packedSize = [&](const std::vector<BYTE>& d) {
+        size_t n = std::min(d.size(), kSample), at = (d.size() - n) / 2;
+        CLzmaEncProps props;
+        LzmaEncProps_Init(&props);
+        props.level = 3;
+        props.dictSize = (UInt32)kSample;
+        props.numThreads = 1;
+        std::vector<BYTE> out(n + n / 2 + 4096);
+        Byte enc[LZMA_PROPS_SIZE];
+        SizeT outLen = out.size(), encLen = sizeof(enc);
+        SRes r = LzmaEncode(out.data(), &outLen, d.data() + at, n, &props, enc, &encLen, 0, nullptr, &kToolAlloc, &kToolAlloc);
+        return r == SZ_OK ? (size_t)outLen : n;
+    };
+    if (packedSize(code) >= packedSize(raw) / 200 * 199) return false;
+
+    // Decode it as setup will, in pieces, before trusting it.
+    X86Decoder dec;
+    size_t pos = 0, piece = 1;
+    bool same = true;
+    for (size_t at = 0; same && at < code.size(); piece = piece * 3 % 1000003 + 1) {
+        size_t take = std::min(piece, code.size() - at);
+        at += take;
+        same = dec.Feed(code.data() + at - take, take, at == code.size(), [&](const BYTE* d, size_t k) {
+            bool eq = pos + k <= raw.size() && !memcmp(raw.data() + pos, d, k);
+            pos += k;
+            return eq;
+        });
+    }
+    if (!same || pos != raw.size()) Fail(L"The x86 filter does not reproduce its input");
+    offset = best.PointerToRawData;
+    return true;
+}
+
+// Returns true if the x86 filter was used (only with LZMA2: LZMS has its own).
+static bool TarAddFile(PayloadWriter& w, const FileItem& f, const PackInfo& pk, bool filter, const BuildCallbacks& cb) {
+    Handle in(pk.linkTo ? INVALID_HANDLE_VALUE
+                        : CreateFileW(f.src.c_str(), GENERIC_READ, FILE_SHARE_READ, nullptr, OPEN_EXISTING, FILE_FLAG_SEQUENTIAL_SCAN, nullptr));
+    if (!pk.linkTo && !in.ok()) Fail(L"Cannot read \"%s\": %s", f.src.c_str(), ErrText(GetLastError()).c_str());
+    ULONGLONG codeAt = 0;
+    std::vector<BYTE> code;
+    bool filtered = filter && !pk.linkTo && FilterCode(in.h, f.size, codeAt, code);
     std::string name = TarPath(f.dest);
     std::string link = pk.linkTo ? TarPath(pk.linkTo->dest) : std::string();
     ULONGLONG size = pk.linkTo ? 0 : f.size;
@@ -1358,6 +1442,7 @@ static void TarAddFile(PayloadWriter& w, const FileItem& f, const PackInfo& pk, 
     if (bigSize) pax += PaxRecord("size", std::to_string(size));
     if (pk.target) pax += PaxRecord("SB.target", "1");
     if (pk.linkTo && pk.copy) pax += PaxRecord("SB.copy", "1");
+    if (filtered) pax += PaxRecord("SB.x86", std::to_string(codeAt) + " " + std::to_string(code.size()));
     if (!pax.empty()) {
         TarHeader(w, "PaxHeader", pax.size(), mtime, 'x');
         w.Write(pax.data(), pax.size());
@@ -1366,24 +1451,30 @@ static void TarAddFile(PayloadWriter& w, const FileItem& f, const PackInfo& pk, 
     if (pk.linkTo) {
         TarHeader(w, ascii && name.size() <= 100 ? name : std::string("file"), 0, mtime, '1',
                   linkAscii && link.size() <= 100 ? link : std::string("file"));
-        return;
+        return false;
     }
     TarHeader(w, ascii && name.size() <= 100 ? name : std::string("file"), f.size, mtime, '0');
 
-    Handle in(CreateFileW(f.src.c_str(), GENERIC_READ, FILE_SHARE_READ, nullptr, OPEN_EXISTING, FILE_FLAG_SEQUENTIAL_SCAN, nullptr));
-    if (!in.ok()) Fail(L"Cannot read \"%s\": %s", f.src.c_str(), ErrText(GetLastError()).c_str());
+    LARGE_INTEGER begin = {};
+    if (!SetFilePointerEx(in.h, begin, nullptr, FILE_BEGIN)) Fail(L"Cannot read \"%s\": %s", f.src.c_str(), ErrText(GetLastError()).c_str());
     std::vector<BYTE> buf(4u << 20);
-    ULONGLONG left = f.size;
+    ULONGLONG left = f.size, at = 0;
     while (left) {
         if (cb.cancel && *cb.cancel) throw BuildError{L"Build cancelled."};
         DWORD want = (DWORD)std::min<ULONGLONG>(left, buf.size()), got = 0;
         if (!ReadFile(in.h, buf.data(), want, &got, nullptr))
             Fail(L"Cannot read \"%s\": %s", f.src.c_str(), ErrText(GetLastError()).c_str());
         if (!got) Fail(L"\"%s\" changed size while it was being packed", f.src.c_str());
+        if (filtered) {  // the code section goes in filtered
+            ULONGLONG a = std::max<ULONGLONG>(at, codeAt), b = std::min<ULONGLONG>(at + got, codeAt + code.size());
+            if (a < b) memcpy(buf.data() + (a - at), code.data() + (a - codeAt), (size_t)(b - a));
+        }
         w.Write(buf.data(), got);
         left -= got;
+        at += got;
     }
     TarPad(w);
+    return filtered;
 }
 
 static std::string Sha256File(const std::wstring& path, const BuildCallbacks& cb) {
@@ -1669,13 +1760,105 @@ static void WriteResources(const std::wstring& exe, const std::vector<NewRes>& a
 // classic-only runtime (STUBLITE), which contains no WebView2 code.
 // uninstaller: the variant without the LZMA2 decoder (UNSTUB, UNSTUBLITE), as
 // an uninstaller has no payload to decompress.
-static void WriteStub(const std::wstring& path, bool webUi, bool uninstaller) {
+static std::vector<BYTE> StubBytes(bool webUi, bool uninstaller) {
     HRSRC r = FindResourceW(nullptr, webUi ? (uninstaller ? L"UNSTUB" : L"STUB") : (uninstaller ? L"UNSTUBLITE" : L"STUBLITE"), RT_RCDATA);
     if (!r) Fail(L"The installer runtime is missing from this program");
     const BYTE* stub = (const BYTE*)LockResource(LoadResource(nullptr, r));
+    return std::vector<BYTE>(stub, stub + SizeofResource(nullptr, r));
+}
+
+static void WriteStub(const std::wstring& path, bool webUi, bool uninstaller) {
+    std::vector<BYTE> stub = StubBytes(webUi, uninstaller);
     Handle h(CreateFileW(path.c_str(), GENERIC_WRITE, 0, nullptr, CREATE_ALWAYS, 0, nullptr));
     if (!h.ok()) Fail(L"Cannot create \"%s\": %s", path.c_str(), ErrText(GetLastError()).c_str());
-    WriteAll(h.h, stub, SizeofResource(nullptr, r), path);
+    WriteAll(h.h, stub.data(), stub.size(), path);
+}
+
+// Compresses `data` with LZMA2, with `ctx` already in the dictionary. The
+// context is encoded as well, to prepare the encoder, but thrown away. The SDK
+// cannot end a block at an exact byte, so the context ends in zeros and the
+// stream starts somewhere in them (`used`).
+static std::vector<BYTE> PackWithContext(const std::vector<BYTE>& ctx, const std::vector<BYTE>& data, size_t& used, BYTE& dictProp) {
+    constexpr size_t kTail = 3000;  // more than the encoder keeps free at the end of a block (2048 + 300)
+    static_assert(kTail < kUninstContextPad, "the stream must start in the padding");
+    std::vector<BYTE> all(ctx), out, buf(1u << 17);
+    all.insert(all.end(), data.begin(), data.end());
+    auto dictSize = [](unsigned p) { return (UInt32)(2 | (p & 1)) << (p / 2 + 11); };
+    dictProp = 0;
+    while (dictSize(dictProp) < all.size()) ++dictProp;
+
+    struct Enc {
+        CLzmaEncHandle h;
+        ~Enc() { if (h) { LzmaEnc_Finish(h); LzmaEnc_Destroy(h, &kToolAlloc, &kToolAlloc); } }
+    } enc{LzmaEnc_Create(&kToolAlloc)};
+    CLzmaEncProps props;
+    LzmaEncProps_Init(&props);
+    props.level = 9;
+    props.fb = 273;
+    props.dictSize = dictSize(dictProp);
+    props.numThreads = 1;
+    Byte propBytes[LZMA_PROPS_SIZE];
+    SizeT propSize = sizeof(propBytes);
+    if (!enc.h || LzmaEnc_SetProps(enc.h, &props) != SZ_OK || LzmaEnc_WriteProperties(enc.h, propBytes, &propSize) != SZ_OK ||
+        LzmaEnc_MemPrepare(enc.h, all.data(), all.size(), 0, &kToolAlloc, &kToolAlloc) != SZ_OK)
+        Fail(L"Cannot compress the uninstaller.");
+
+    size_t pos = 0, packed = 0;
+    auto block = [&](bool reInit, size_t maxIn) {  // returns how much input it took
+        packed = buf.size();
+        UInt32 n = (UInt32)std::min<size_t>(maxIn, 1u << 21);
+        SRes r = LzmaEnc_CodeOneMemBlock(enc.h, reInit, buf.data(), &packed, 1u << 16, &n);
+        if ((r != SZ_OK && r != SZ_ERROR_OUTPUT_EOF) || !n) Fail(L"Cannot compress the uninstaller (error %d).", (int)r);
+        if (r != SZ_OK) packed = buf.size();
+        pos += n;
+        return (size_t)n;
+    };
+    while (ctx.size() - pos > kTail) block(pos == 0, ctx.size() - pos);
+    used = pos;
+
+    bool needState = true;  // the first LZMA chunk resets the state and sets the properties
+    while (pos < all.size()) {
+        size_t start = pos;
+        LzmaEnc_SaveState(enc.h);
+        size_t n = block(needState, 1u << 21);
+        if (packed + 2 >= n || packed > (1u << 16)) {  // does not compress: stored chunks
+            for (size_t k = 0; k < n;) {
+                size_t take = std::min<size_t>(n - k, 1u << 16);
+                out.insert(out.end(), {(BYTE)2, (BYTE)((take - 1) >> 8), (BYTE)(take - 1)});
+                out.insert(out.end(), all.begin() + start + k, all.begin() + start + k + take);
+                k += take;
+            }
+            LzmaEnc_RestoreState(enc.h);
+            continue;
+        }
+        size_t u = n - 1, c = packed - 1;
+        out.insert(out.end(), {(BYTE)((needState ? 0xC0 : 0x80) | (u >> 16)), (BYTE)(u >> 8), (BYTE)u, (BYTE)(c >> 8), (BYTE)c});
+        if (needState) out.push_back(propBytes[0]);
+        out.insert(out.end(), buf.begin(), buf.begin() + packed);
+        needState = false;
+    }
+    out.push_back(0);  // end mark
+    return out;
+}
+
+// The UNINST resource for uninstall.exe (see lzmatools.h); `exe` itself if packing does not help.
+static std::vector<BYTE> PackUninstaller(const std::vector<BYTE>& exe, const std::vector<BYTE>& ctx, uint32_t flags) {
+    if (ctx.size() + exe.size() > kUninstMaxSize) return exe;
+    UninstHeader h = {};
+    memcpy(h.magic, kUninstMagic, 4);
+    h.flags = flags;
+    h.rawSize = (uint32_t)exe.size();
+    h.contextSize = (uint32_t)ctx.size();
+    size_t used = 0;
+    BYTE prop = 0;
+    std::vector<BYTE> packed = PackWithContext(ctx, exe, used, prop);
+    h.contextUsed = (uint32_t)used;
+    h.dictProp = prop;
+    if (!Sha256(exe.data(), exe.size(), h.sha256)) Fail(L"Cannot compute the uninstaller's hash.");
+    std::vector<BYTE> res((BYTE*)&h, (BYTE*)&h + sizeof(h)), back;
+    res.insert(res.end(), packed.begin(), packed.end());
+    if (!UnpackUninstaller(res.data(), res.size(), ctx, back) || back != exe) Fail(L"The packed uninstaller does not reproduce uninstall.exe");
+    return res.size() < exe.size() ? res : exe;
 }
 
 struct TempFile {
@@ -2129,7 +2312,8 @@ BuildResult Build(const Project& p, const std::wstring& outputOverride, const Bu
     }
     // Optional web UIs: every file under the folder, served by the stub at https://setup.local/.
     // CustomUI is packed into the installer, UninstallCustomUI into uninstall.exe.
-    auto packWebUi = [&](const wchar_t* key, const wchar_t* what) -> std::vector<BYTE> {
+    // `blob` receives the files before compression.
+    auto packWebUi = [&](const wchar_t* key, const wchar_t* what, std::vector<BYTE>& blob) -> std::vector<BYTE> {
         std::wstring uiDir = ResolvePath(p, p.Get(key));
         while (uiDir.size() > 3 && uiDir.back() == L'\\') uiDir.pop_back();
         if (!IsDir(uiDir)) Fail(L"%s: %s web UI folder not found: %s", at(key).c_str(), what, uiDir.c_str());
@@ -2138,7 +2322,7 @@ BuildResult Build(const Project& p, const std::wstring& outputOverride, const Bu
         bool hasIndex = false;
         for (auto& f : uiFiles) hasIndex |= IEquals(f.dest, L"index.html");
         if (!hasIndex) Fail(L"%s: the %s web UI folder must contain index.html: %s", at(key).c_str(), what, uiDir.c_str());
-        std::vector<BYTE> blob, data;
+        std::vector<BYTE> data;
         for (auto& f : uiFiles) {
             if (f.size > kMaxUiSize || blob.size() + f.size > kMaxUiSize) Fail(L"The web UI folder is larger than 256 MB");
             if (!ReadAll(f.src, data)) Fail(L"Cannot read \"%s\": %s", f.src.c_str(), ErrText(GetLastError()).c_str());
@@ -2177,11 +2361,14 @@ BuildResult Build(const Project& p, const std::wstring& outputOverride, const Bu
         for (auto* key : {L"CustomUISilent", L"CustomUIAsksScope"})
             if (cfg.GetBool(key, false)) log(std::wstring(L"Warning: ") + key + L" has no effect without an installer web UI (CustomUI)");
     if (installerWeb && cfg.GetBool(L"CustomUISilent", false)) log(L"The page also runs with /S and /P (CustomUISilent=yes)");
-    if (installerWeb) res.push_back({RT_RCDATA, kResWebUi, packWebUi(L"CustomUI", L"Installer")});
-    std::vector<BYTE> uninstallUi;
+    std::vector<BYTE> setupUi, setupUiRaw, uninstallUi, uninstallUiRaw;
+    if (installerWeb) {
+        setupUi = packWebUi(L"CustomUI", L"Installer", setupUiRaw);
+        res.push_back({RT_RCDATA, kResWebUi, setupUi});
+    }
     if (webEnabled && !p.Get(L"UninstallCustomUI").empty()) {
         if (!cfg.GetBool(L"Uninstaller", true)) log(L"Note: UninstallCustomUI is ignored because Uninstaller=no");
-        else uninstallUi = packWebUi(L"UninstallCustomUI", L"Uninstaller");
+        else uninstallUi = packWebUi(L"UninstallCustomUI", L"Uninstaller", uninstallUiRaw);
     }
 
     IconSet icons;
@@ -2208,6 +2395,7 @@ BuildResult Build(const Project& p, const std::wstring& outputOverride, const Bu
     for (size_t i = 3; i <= outDir.size(); ++i)
         if (i == outDir.size() || outDir[i] == L'\\') CreateDirectoryW(outDir.substr(0, i).c_str(), nullptr);
 
+    std::vector<BYTE> stubContext;
     // The uninstaller: the stub with this product's config (in uninstall mode),
     // icon, manifest and version info, but no payload or wizard texts.
     if (cfg.GetBool(L"Uninstaller", true)) {
@@ -2225,6 +2413,32 @@ BuildResult Build(const Project& p, const std::wstring& outputOverride, const Bu
                 Fail(L"%s: UninstallCustomUISize must look like 600x420 (320x240 to 3840x2160)", at(L"UninstallCustomUISize").c_str());
             unCfg.values[L"CustomUISize"] = std::to_wstring(uw) + L"x" + std::to_wstring(uh);
         }
+        // The web UI in the context uninstall.exe is packed with (see lzmatools.h).
+        uint32_t unFlags = 0;
+        const std::vector<BYTE>* uiContext = nullptr;
+        if (!uninstallUi.empty() && uninstallUi == setupUi && setupUi.size() <= kUninstMaxUi) {
+            unFlags = kUninstUiPacked;
+            uiContext = &setupUi;
+        } else if (!uninstallUi.empty() && !setupUi.empty() && setupUiRaw.size() + uninstallUiRaw.size() <= kUninstMaxUi) {
+            // Different pages often share images. Those can only be found in the
+            // installer's page if both are unpacked, so uninstall.exe then gets
+            // its page uncompressed. Worth it if the installer shrinks by more
+            // than uninstall.exe grows.
+            std::vector<BYTE> c = setupUiRaw;
+            c.resize(c.size() + kUninstContextPad);
+            size_t used = 0;
+            BYTE prop = 0;
+            size_t own = PackWithContext(c, uninstallUiRaw, used, prop).size();
+            if (own + uninstallUiRaw.size() < 2 * uninstallUi.size()) {
+                UiHeader uh = {};
+                memcpy(uh.magic, kUiMagic, 4);
+                uh.rawSize = uninstallUiRaw.size();
+                uninstallUi.assign((BYTE*)&uh, (BYTE*)&uh + sizeof(uh));
+                uninstallUi.insert(uninstallUi.end(), uninstallUiRaw.begin(), uninstallUiRaw.end());
+                unFlags = kUninstUiRaw;
+                uiContext = &setupUiRaw;
+            }
+        }
         std::vector<NewRes> unRes = {configRes(unCfg)};
         if (!uninstallUi.empty()) unRes.push_back({RT_RCDATA, kResWebUi, uninstallUi});
         for (auto& r : res)
@@ -2239,7 +2453,16 @@ BuildResult Build(const Project& p, const std::wstring& outputOverride, const Bu
         if (!cb.signTool.empty()) SignFile(cb.signTool, un.path, L"uninstall.exe", cb);
         std::vector<BYTE> bytes;
         if (!ReadAll(un.path, bytes)) Fail(L"Cannot read \"%s\"", un.path.c_str());
-        res.push_back({RT_RCDATA, kResUninstaller, bytes});
+        // Packed against the installer's own program, icons and web UI.
+        std::vector<BYTE> stub = StubBytes(installerWeb, false);
+        if (!AddProgramContext(stub.data(), std::min(stub.size(), kStubHead), stubContext)) Fail(L"The installer runtime cannot be read.");
+        std::vector<BYTE> ctx = stubContext;
+        for (auto& i : icons.images) ctx.insert(ctx.end(), i.begin(), i.end());
+        if (uiContext) ctx.insert(ctx.end(), uiContext->begin(), uiContext->end());
+        ctx.resize(ctx.size() + kUninstContextPad);
+        std::vector<BYTE> packed = PackUninstaller(bytes, ctx, unFlags);
+        log(L"Uninstaller: " + FormatSize(bytes.size()) + L" -> " + FormatSize(packed.size()));
+        res.push_back({RT_RCDATA, kResUninstaller, std::move(packed)});
     }
 
     // ---- Installer executable + appended payload ---------------------------
@@ -2247,6 +2470,11 @@ BuildResult Build(const Project& p, const std::wstring& outputOverride, const Bu
     WriteStub(tmp.path, installerWeb, false);
     if (!installerWeb) log(L"Installer runtime: classic UI only (no WebView2)");
     WriteResources(tmp.path, res);
+    if (!stubContext.empty()) {  // setup reads its program code from the finished file
+        std::vector<BYTE> file, ctx;
+        if (!ReadAll(tmp.path, file) || !AddProgramContext(file.data(), std::min(file.size(), kStubHead), ctx) || ctx != stubContext)
+            Fail(L"The installer runtime changed while its resources were written.");
+    }
 
     // Slice files of an earlier build are replaced or deleted only once the new
     // installer is complete (DataSink::Commit).
@@ -2267,14 +2495,16 @@ BuildResult Build(const Project& p, const std::wstring& outputOverride, const Bu
             PayloadWriter w(sink, out.h, tmp.path, alg, total, cb, lopt);
             if (alg == kAlgLzma2)
                 log(L"LZMA2 dictionary: " + FormatSize(w.DictionaryUsed()) + L" (setup needs about this much memory to unpack)");
+            size_t filtered = 0;
             for (size_t i = 0; i < files.size(); ++i) {
                 auto& f = files[i];
                 if (pack[i].linkTo)
                     log(L"   " + f.dest + L"   (same as " + pack[i].linkTo->dest + (pack[i].copy ? L", copied)" : L", hard link)"));
                 else
                     log(L"   " + f.dest + L"   " + FormatSize(f.size));
-                TarAddFile(w, f, pack[i], cb);
+                filtered += TarAddFile(w, f, pack[i], alg == kAlgLzma2, cb);
             }
+            if (filtered) log(L"x86 filter: used for " + std::to_wstring(filtered) + L" program file(s)");
             w.Zeros(1024);  // tar end-of-archive marker
             PatchPayloadBinding(out.h, tmp.path, w.Finish());
         }

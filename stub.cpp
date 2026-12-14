@@ -27,7 +27,7 @@
 #include <wrl/client.h>
 #include <restartmanager.h>
 #ifndef SB_NO_DECODER  // the LZMA2 decoder (Compression=lzma2); see build.cmd
-#include "Lzma2Dec.h"
+#include "lzmatools.h"
 #endif
 #ifndef SB_NO_WEBUI  // stub_lite.cpp builds this file without the web UI (no WebView2 code)
 #include <wrl.h>
@@ -273,6 +273,23 @@ static bool GetTextRes(const wchar_t* name, std::vector<BYTE>& out) {
     bool ok = Decompress(dh, d + sizeof(UiHeader), n - sizeof(UiHeader), out.data(), out.size(), &got) && got == out.size();
     CloseDecompressor(dh);
     if (!ok) out.clear();
+    return ok;
+}
+
+// A WEBUI resource's files as one blob (see common.h).
+static bool UnpackUiRes(const BYTE* d, size_t n, std::vector<BYTE>& raw) {
+    const UiHeader* h = (const UiHeader*)d;
+    if (n < sizeof(UiHeader) || memcmp(h->magic, kUiMagic, 4) != 0 || h->rawSize > kMaxUiSize) return false;
+    if (!h->algorithm) {
+        raw.assign(d + sizeof(UiHeader), d + n);
+        return true;
+    }
+    DECOMPRESSOR_HANDLE dh = nullptr;
+    if (!CreateDecompressor(h->algorithm, nullptr, &dh)) return false;
+    raw.resize((size_t)h->rawSize);
+    SIZE_T got = 0;
+    bool ok = Decompress(dh, d + sizeof(UiHeader), n - sizeof(UiHeader), raw.data(), raw.size(), &got) && got == raw.size();
+    CloseDecompressor(dh);
     return ok;
 }
 
@@ -1173,11 +1190,7 @@ public:
             case META: {
                 size_t take = (size_t)std::min<ULONGLONG>(n, remaining_);
                 if (state_ == DATA) {
-                    DWORD put = 0;
-                    if (!WriteFile(out_, p, (DWORD)take, &put, nullptr) || put != take) {
-                        st_.error = L"An error occurred while writing the file:\n" + curPath_ + L"\n\n" + ErrText(GetLastError());
-                        return false;
-                    }
+                    if (!WriteData(p, take)) return false;
                 } else if (state_ == META) {
                     meta_.append((const char*)p, take);
                 }
@@ -1198,6 +1211,30 @@ public:
 
 private:
     enum State { HEADER, DATA, SKIP, META, PAD, END };
+
+    bool WriteOut(const BYTE* p, size_t n) {
+        DWORD put = 0;
+        if (WriteFile(out_, p, (DWORD)n, &put, nullptr) && put == n) return true;
+        st_.error = L"An error occurred while writing the file:\n" + curPath_ + L"\n\n" + ErrText(GetLastError());
+        return false;
+    }
+
+    // File content; the part named by SB.x86 goes through the x86 filter.
+    bool WriteData(const BYTE* p, size_t n) {
+#ifndef SB_NO_DECODER
+        while (n && filePos_ < x86End_) {
+            bool in = filePos_ >= x86Start_;
+            size_t take = (size_t)std::min<ULONGLONG>(n, (in ? x86End_ : x86Start_) - filePos_);
+            filePos_ += take;
+            auto write = [&](const BYTE* d, size_t k) { return WriteOut(d, k); };
+            if (!(in ? x86_.Feed(p, take, filePos_ == x86End_, write) : WriteOut(p, take))) return false;
+            p += take;
+            n -= take;
+        }
+        filePos_ += n;
+#endif
+        return !n || WriteOut(p, n);
+    }
 
     bool Corrupt() { st_.error = L"The setup files are corrupted. Please obtain a new copy of the program."; return false; }
 
@@ -1241,6 +1278,18 @@ private:
             bool target = paxTarget_, copy = paxCopy_;
             paxPath_.clear(); longName_.clear(); paxLink_.clear(); havePaxSize_ = false;
             paxTarget_ = paxCopy_ = false;
+#ifndef SB_NO_DECODER
+            filePos_ = x86Start_ = x86End_ = 0;
+            if (!paxX86_.empty()) {
+                char* rest = nullptr;
+                x86Start_ = _strtoui64(paxX86_.c_str(), &rest, 10);
+                ULONGLONG len = _strtoui64(rest, nullptr, 10);
+                paxX86_.clear();
+                if (x86Start_ > size || len > size - x86Start_) return Corrupt();
+                x86End_ = len ? x86Start_ + len : 0;
+                x86_.Reset();
+            }
+#endif
 
             std::wstring rel;
             if (!SafeRelativePath(name, rel)) {
@@ -1434,6 +1483,9 @@ private:
                 paxSize_ = found ? _strtoui64(sz.c_str(), nullptr, 10) : 0;
                 paxTarget_ = PaxValue(meta_, "SB.target", found) == "1";
                 paxCopy_ = PaxValue(meta_, "SB.copy", found) == "1";
+#ifndef SB_NO_DECODER
+                paxX86_ = PaxValue(meta_, "SB.x86", found);
+#endif
             }
         }
         state_ = pad_ ? PAD : HEADER;
@@ -1458,6 +1510,11 @@ private:
     std::map<std::wstring, const FileRule*> rules_;
     std::wstring curPath_;
     ULONGLONG curMtime_ = 0;
+#ifndef SB_NO_DECODER
+    std::string paxX86_;
+    ULONGLONG filePos_ = 0, x86Start_ = 0, x86End_ = 0;  // the part of the current file to filter
+    X86Decoder x86_;
+#endif
 };
 
 static const wchar_t kCorrupt[] =
@@ -1871,6 +1928,42 @@ static void ReadUninstallLog(const std::wstring& path, std::vector<std::pair<wch
 
 static bool WriteUninstallLog(const std::wstring& dat, const std::vector<std::pair<wchar_t, std::wstring>>& entries, std::wstring& err);
 
+#ifndef SB_NO_DECODER
+// Unpacks uninstall.exe from the UNINST resource. Its context (see lzmatools.h)
+// comes from this setup's file and resources. The file could be replaced while
+// setup runs, but the result must match the SHA-256 in the resource, which is mapped.
+static bool LoadPackedUninstaller(const BYTE* res, DWORD n, std::vector<BYTE>& out) {
+    UninstHeader h;
+    if (n < sizeof(h)) return false;
+    memcpy(&h, res, sizeof(h));
+    HANDLE f = CreateFileW(g.exePath.c_str(), GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_DELETE, nullptr, OPEN_EXISTING, 0, nullptr);
+    if (f == INVALID_HANDLE_VALUE) return false;
+    LARGE_INTEGER size = {};
+    GetFileSizeEx(f, &size);
+    std::vector<BYTE> head((size_t)std::min<ULONGLONG>((ULONGLONG)size.QuadPart, kStubHead)), ctx;
+    bool ok = !head.empty() && ReadAt(f, 0, head.data(), head.size());
+    CloseHandle(f);
+    if (!ok || !AddProgramContext(head.data(), head.size(), ctx)) return false;
+    for (int i = 1;; ++i) {  // the icon images
+        HRSRC r = FindResourceW(nullptr, MAKEINTRESOURCEW(i), RT_ICON);
+        const BYTE* d = r ? (const BYTE*)LockResource(LoadResource(nullptr, r)) : nullptr;
+        if (!d) break;
+        ctx.insert(ctx.end(), d, d + SizeofResource(nullptr, r));
+    }
+    if (h.flags) {
+        const BYTE* ui; DWORD uiSize;
+        if (!GetRes(kResWebUi, ui, uiSize)) return false;
+        std::vector<BYTE> raw;
+        if (h.flags & kUninstUiRaw) {
+            if (!UnpackUiRes(ui, uiSize, raw)) return false;
+            ctx.insert(ctx.end(), raw.begin(), raw.end());
+        } else ctx.insert(ctx.end(), ui, ui + uiSize);
+    }
+    ctx.resize(ctx.size() + kUninstContextPad);
+    return UnpackUninstaller(res, n, ctx, out);
+}
+#endif
+
 static bool WriteUninstaller(InstallState& st) {
     NotifyText(WM_APP_STATUS, L"Creating uninstaller...");
     std::wstring exe = st.dir + L"\\uninstall.exe", dat = st.dir + L"\\uninstall.dat";
@@ -1883,6 +1976,18 @@ static bool WriteUninstaller(InstallState& st) {
         st.error = L"The uninstaller is missing from the setup files.";
         return false;
     }
+#ifndef SB_NO_DECODER
+    std::vector<BYTE> unpacked;
+    if (unSize >= sizeof(UninstHeader) && !memcmp(unData, kUninstMagic, 4)) {
+        if (!LoadPackedUninstaller(unData, unSize, unpacked)) {
+            Log(L"The uninstaller could not be unpacked");
+            st.error = kCorrupt;
+            return false;
+        }
+        unData = unpacked.data();
+        unSize = (DWORD)unpacked.size();
+    }
+#endif
     if (!BackupBeforeWrite(st, exe, st.error)) return false;
     bool existed = Exists(exe);
     HANDLE uh = OpenForWrite(exe, st.error);

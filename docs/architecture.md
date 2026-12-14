@@ -21,7 +21,7 @@ the stub and customises it with `UpdateResource`.
 The stub is built four times. `STUB` includes the web UI host and the static
 WebView2 loader. `STUBLITE` (`stub_lite.cpp`, which compiles `stub.cpp` with
 `SB_NO_WEBUI`) has only the classic UI, so it contains no WebView2 code and is
-about 140 KB smaller. Both contain the LZMA2 decoder (about 13 KB).
+about 140 KB smaller. Both contain the LZMA2 decoder and x86 filter (about 20 KB).
 `UNSTUB` and `UNSTUBLITE` are the same without it (`SB_NO_DECODER`); they are
 used for uninstallers, which never decompress anything. The builder uses
 `STUB`/`UNSTUB` only for a program that gets a web UI folder (and
@@ -59,6 +59,20 @@ saves about 100 KB per stub.
    `Mode=uninstall`, the uninstaller web UI, and the same icon and manifest. It
    is stored in the installer as the `UNINST` resource and written out as
    `uninstall.exe` during installation.
+
+   It is packed with LZMA2 against a *context*: data the installer contains
+   anyway, which is mostly the same as the uninstaller's (`lzmatools.h`). The
+   context is the installer stub's `.text` and `.rdata` sections, the icon
+   images and the web UI. Both sides put it in the LZMA2 dictionary first, so
+   only what differs is stored: about 50 to 70 KB instead of 0.5 to 1.6 MB.
+   - If the two web UIs are the same, the packed `WEBUI` resource is the
+     context. If they differ, both are used unpacked, so shared images are
+     found; `uninstall.exe` then holds its page uncompressed. The builder does
+     that only if the installer shrinks by more than `uninstall.exe` grows.
+   - The payload binding, filled in later, counts as zeros. A signature changes
+     neither section, so signed installers work the same.
+   - The builder unpacks the result again and compares it. Setup checks the
+     SHA-256 in the resource's header (magic `SPUN`) before writing the file.
 5. **Payload.** The files are streamed into a tar archive:
    - Format: ustar, with pax headers for long or non-ASCII names and files
      over 8 GiB.
@@ -75,6 +89,13 @@ saves about 100 KB per stub.
      dictionary size) and is written in 64 MiB verification blocks. The
      builder decodes every block again and fails if the result is not the
      input (compared by SHA-256).
+   - With LZMA2, the code section of x86 and x64 programs first goes through the
+     x86 filter (BCJ), which turns the relative targets of calls and jumps into
+     absolute ones, so calls to the same function repeat. It is lossless. The
+     pax record `SB.x86=<offset> <size>` names the filtered part of the file.
+     The builder compresses a 1 MB sample both ways and uses the filter only if
+     it helps (not for .NET code, for example), and decodes the result again to
+     compare it. LZMS has such a filter built in.
 
 ## Payload layout
 

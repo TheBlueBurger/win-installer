@@ -205,21 +205,8 @@ static bool HasWebUi() {
 
 static bool LoadWebUiFiles() {
     const BYTE* d; DWORD n;
-    if (!GetRes(kResWebUi, d, n) || n < sizeof(UiHeader)) return false;
-    const UiHeader* h = (const UiHeader*)d;
-    if (memcmp(h->magic, kUiMagic, 4) != 0 || h->rawSize > kMaxUiSize) return false;
     std::vector<BYTE> raw;
-    if (h->algorithm) {
-        DECOMPRESSOR_HANDLE dh = nullptr;
-        if (!CreateDecompressor(h->algorithm, nullptr, &dh)) return false;
-        raw.resize((size_t)h->rawSize);
-        SIZE_T got = 0;
-        bool ok = Decompress(dh, d + sizeof(UiHeader), n - sizeof(UiHeader), raw.data(), raw.size(), &got) && got == raw.size();
-        CloseDecompressor(dh);
-        if (!ok) return false;
-    } else {
-        raw.assign(d + sizeof(UiHeader), d + n);
-    }
+    if (!GetRes(kResWebUi, d, n) || !UnpackUiRes(d, n, raw)) return false;
     size_t pos = 0;
     while (pos + 8 <= raw.size()) {
         uint32_t pathLen, dataLen;

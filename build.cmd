@@ -37,17 +37,17 @@ if not exist "%LZMA%\Lzma2Dec.h" (
     del deps\lzma.7z
 )
 rem Two static libraries:
-rem  - lzma_dec: the LZMA2 decoder for the setup runtime (about 12 KB)
-rem  - lzma_full: encoder (match finder on a second thread) and decoder for the builder
-if not exist build\lzma%LZMAVER%_dec mkdir build\lzma%LZMAVER%_dec
-if not exist build\lzma%LZMAVER%_full mkdir build\lzma%LZMAVER%_full
-if not exist build\lzma%LZMAVER%_dec.lib (
-    cl /nologo /c /O2 /Gy /Gw /MT /Fobuild\lzma%LZMAVER%_dec\ %LZMA%\LzmaDec.c %LZMA%\Lzma2Dec.c >nul || exit /b 1
-    lib /nologo /out:build\lzma%LZMAVER%_dec.lib build\lzma%LZMAVER%_dec\*.obj || exit /b 1
+rem  - lzma_dec: the LZMA2 decoder and x86 filter for the setup runtime (about 13 KB)
+rem  - lzma_full: encoder (match finder on a second thread), decoder and x86 filter for the builder
+if not exist build\lzma%LZMAVER%x_dec mkdir build\lzma%LZMAVER%x_dec
+if not exist build\lzma%LZMAVER%x_full mkdir build\lzma%LZMAVER%x_full
+if not exist build\lzma%LZMAVER%x_dec.lib (
+    cl /nologo /c /O2 /Gy /Gw /MT /Fobuild\lzma%LZMAVER%x_dec\ %LZMA%\LzmaDec.c %LZMA%\Lzma2Dec.c %LZMA%\Bra86.c >nul || exit /b 1
+    lib /nologo /out:build\lzma%LZMAVER%x_dec.lib build\lzma%LZMAVER%x_dec\*.obj || exit /b 1
 )
-if not exist build\lzma%LZMAVER%_full.lib (
-    cl /nologo /c /O2 /Gy /Gw /MT /Fobuild\lzma%LZMAVER%_full\ %LZMA%\Alloc.c %LZMA%\CpuArch.c %LZMA%\LzFind.c %LZMA%\LzFindMt.c %LZMA%\LzFindOpt.c %LZMA%\LzmaEnc.c %LZMA%\Lzma2Enc.c %LZMA%\MtCoder.c %LZMA%\MtDec.c %LZMA%\7zStream.c %LZMA%\Threads.c %LZMA%\LzmaDec.c %LZMA%\Lzma2Dec.c >nul || exit /b 1
-    lib /nologo /out:build\lzma%LZMAVER%_full.lib build\lzma%LZMAVER%_full\*.obj || exit /b 1
+if not exist build\lzma%LZMAVER%x_full.lib (
+    cl /nologo /c /O2 /Gy /Gw /MT /Fobuild\lzma%LZMAVER%x_full\ %LZMA%\Alloc.c %LZMA%\CpuArch.c %LZMA%\LzFind.c %LZMA%\LzFindMt.c %LZMA%\LzFindOpt.c %LZMA%\LzmaEnc.c %LZMA%\Lzma2Enc.c %LZMA%\MtCoder.c %LZMA%\MtDec.c %LZMA%\7zStream.c %LZMA%\Threads.c %LZMA%\LzmaDec.c %LZMA%\Lzma2Dec.c %LZMA%\Bra86.c >nul || exit /b 1
+    lib /nologo /out:build\lzma%LZMAVER%x_full.lib build\lzma%LZMAVER%x_full\*.obj || exit /b 1
 )
 
 if not exist builder.ico powershell -NoProfile -ExecutionPolicy Bypass -File tools\make-icon.ps1 || exit /b 1
@@ -59,18 +59,18 @@ rem anyway) and use the C runtime that is part of Windows 10 and later (ucrtbase
 rem through its api-ms-win-crt API sets) instead of a static copy of it.
 set STUBCFLAGS=/nologo /O1 /Gy /Gw /MT /EHsc /W4 /std:c++17 /Fobuild\
 set "STUBLINK=/SUBSYSTEM:WINDOWS /MANIFEST:NO /OPT:REF /OPT:ICF /NODEFAULTLIB:libucrt.lib /DEFAULTLIB:ucrt.lib %SAFEDLL% /DELAYLOAD:comctl32.dll /DELAYLOAD:version.dll /DELAYLOAD:msimg32.dll /DELAYLOAD:rstrtmgr.dll"
-cl %STUBCFLAGS% /I"%LZMA%" /I"%WV2%\include" stub.cpp build\stub.res build\lzma%LZMAVER%_dec.lib /Fe:build\stub.exe /link %STUBLINK% /LIBPATH:"%WV2%\x64" /DELAYLOAD:dwmapi.dll || exit /b 1
-cl %STUBCFLAGS% /I"%LZMA%" stub_lite.cpp build\stub.res build\lzma%LZMAVER%_dec.lib /Fe:build\stub_lite.exe /link %STUBLINK% || exit /b 1
+cl %STUBCFLAGS% /I"%LZMA%" /I"%WV2%\include" stub.cpp build\stub.res build\lzma%LZMAVER%x_dec.lib /Fe:build\stub.exe /link %STUBLINK% /LIBPATH:"%WV2%\x64" /DELAYLOAD:dwmapi.dll || exit /b 1
+cl %STUBCFLAGS% /I"%LZMA%" stub_lite.cpp build\stub.res build\lzma%LZMAVER%x_dec.lib /Fe:build\stub_lite.exe /link %STUBLINK% || exit /b 1
 cl %STUBCFLAGS% /DSB_NO_DECODER /I"%WV2%\include" stub.cpp build\stub.res /Fe:build\unstub.exe /link %STUBLINK% /LIBPATH:"%WV2%\x64" /DELAYLOAD:dwmapi.dll || exit /b 1
 cl %STUBCFLAGS% /DSB_NO_DECODER stub_lite.cpp build\stub.res /Fe:build\unstub_lite.exe /link %STUBLINK% || exit /b 1
 
 echo [2/7] Building SetupBuilderCmd.exe (command line)
 rc /nologo /fo build\builder_cli.res builder_cli.rc || exit /b 1
-cl %CFLAGS% /I"%LZMA%" builder_cli.cpp buildcore.cpp build\builder_cli.res build\lzma%LZMAVER%_full.lib /Fe:SetupBuilderCmd.exe /link %SAFEDLL% delayimp.lib /SUBSYSTEM:CONSOLE /MANIFEST:EMBED /MANIFESTUAC:"level='asInvoker'" || exit /b 1
+cl %CFLAGS% /I"%LZMA%" builder_cli.cpp buildcore.cpp build\builder_cli.res build\lzma%LZMAVER%x_full.lib /Fe:SetupBuilderCmd.exe /link %SAFEDLL% delayimp.lib /SUBSYSTEM:CONSOLE /MANIFEST:EMBED /MANIFESTUAC:"level='asInvoker'" || exit /b 1
 
 echo [3/7] Building SetupBuilder.exe (GUI)
 rc /nologo /fo build\builder_gui.res builder_gui.rc || exit /b 1
-cl %CFLAGS% /I"%LZMA%" builder_gui.cpp buildcore.cpp build\builder_gui.res build\lzma%LZMAVER%_full.lib /Fe:SetupBuilder.exe /link %SAFEDLL% /DELAYLOAD:comctl32.dll /DELAYLOAD:uxtheme.dll delayimp.lib /SUBSYSTEM:WINDOWS /MANIFEST:NO || exit /b 1
+cl %CFLAGS% /I"%LZMA%" builder_gui.cpp buildcore.cpp build\builder_gui.res build\lzma%LZMAVER%x_full.lib /Fe:SetupBuilder.exe /link %SAFEDLL% /DELAYLOAD:comctl32.dll /DELAYLOAD:uxtheme.dll delayimp.lib /SUBSYSTEM:WINDOWS /MANIFEST:NO || exit /b 1
 
 echo [4/7] Building example application
 cl /nologo /O2 /MT /EHsc example\src\counter.cpp /Fobuild\ /Fe:example\app\Counter.exe /link /SUBSYSTEM:WINDOWS || exit /b 1
