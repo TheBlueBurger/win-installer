@@ -171,6 +171,48 @@ inline bool ParseRegPath(const std::wstring& path, HKEY& root, std::wstring& sub
     return true;
 }
 
+// Keys (below HKCU or HKLM) that belong to Windows or hold the settings of many
+// programs. The uninstaller never deletes one of them as a whole, and the
+// builder warns about uninsdeletekey on them. Only these exact keys: a key of
+// the app's own below them ("Software\MyApp") is not in the list.
+inline bool IsSharedRegKey(const std::wstring& subkey) {
+    std::vector<std::wstring> parts;
+    for (auto& p : Split(Lower(subkey), L'\\')) if (!p.empty()) parts.push_back(p);
+    std::wstring key;
+    for (size_t i = 0; i < parts.size(); ++i) {
+        // The 32-bit view: Software\WOW6432Node\X counts as Software\X.
+        if (parts[i] == L"wow6432node" && i > 0 && i + 1 < parts.size()) continue;
+        key += (key.empty() ? L"" : L"\\") + parts[i];
+    }
+    if (key.empty()) return true;  // the root itself
+    static const wchar_t* const kShared[] = {
+        L"software", L"software\\wow6432node", L"software\\classes", L"software\\classes\\wow6432node",
+        L"software\\classes\\*", L"software\\classes\\*\\shell", L"software\\classes\\*\\shellex",
+        L"software\\classes\\*\\shellex\\contextmenuhandlers", L"software\\classes\\allfilesystemobjects",
+        L"software\\classes\\appid", L"software\\classes\\applications", L"software\\classes\\clsid",
+        L"software\\classes\\directory", L"software\\classes\\directory\\background",
+        L"software\\classes\\directory\\background\\shell", L"software\\classes\\directory\\shell",
+        L"software\\classes\\directory\\shellex", L"software\\classes\\drive", L"software\\classes\\drive\\shell",
+        L"software\\classes\\folder", L"software\\classes\\folder\\shell", L"software\\classes\\interface",
+        L"software\\classes\\local settings", L"software\\classes\\mime", L"software\\classes\\protocols",
+        L"software\\classes\\systemfileassociations", L"software\\classes\\typelib",
+        L"software\\clients", L"software\\clients\\startmenuinternet", L"software\\microsoft",
+        L"software\\microsoft\\internet explorer", L"software\\microsoft\\office",
+        L"software\\microsoft\\windows", L"software\\microsoft\\windows\\currentversion",
+        L"software\\microsoft\\windows\\currentversion\\app paths", L"software\\microsoft\\windows\\currentversion\\explorer",
+        L"software\\microsoft\\windows\\currentversion\\policies", L"software\\microsoft\\windows\\currentversion\\run",
+        L"software\\microsoft\\windows\\currentversion\\runonce", L"software\\microsoft\\windows\\currentversion\\uninstall",
+        L"software\\microsoft\\windows nt", L"software\\microsoft\\windows nt\\currentversion",
+        L"software\\policies", L"software\\policies\\microsoft", L"software\\registeredapplications",
+        L"appevents", L"console", L"control panel", L"environment", L"eudc", L"keyboard layout", L"network", L"printers",
+        L"system", L"volatile environment", L"hardware", L"sam", L"security",
+        L"system\\currentcontrolset", L"system\\currentcontrolset\\control", L"system\\currentcontrolset\\enum",
+        L"system\\currentcontrolset\\services", L"system\\currentcontrolset\\services\\eventlog",
+        L"system\\currentcontrolset\\services\\eventlog\\application"};
+    for (auto* s : kShared) if (key == s) return true;
+    return false;
+}
+
 // A number as the builder accepts it: decimal, or hexadecimal with "0x". A
 // leading zero is decimal ("010" is 10, not octal 8).
 inline unsigned long long ParseNumber(const std::wstring& text) {

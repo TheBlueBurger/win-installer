@@ -2,7 +2,7 @@
 
 A project is a UTF-8 (or UTF-16) text file divided into sections.
 
-- Lines starting with `;` or `//` are comments.
+- Lines starting with `;` or `//` are comments. A comment needs a line of its own: after a value, it would be part of the value.
 - Relative paths are relative to the project file.
 - `[Setup]` uses `Name=Value` lines.
 - Every other section has one entry per line, written as
@@ -33,11 +33,11 @@ Errors are reported with their line number, for example
 | `AppCopyright` | | Copyright (version info) |
 | `AppURL` | | Support link shown in Settings > Apps |
 | `AppId` | `AppName` | Name of the Settings > Apps registry key. **Keep it identical across versions** so upgrades replace the existing entry and reuse the previous install folder (see [updates.md](updates.md)). Must not contain `\` or `/` |
-| `DefaultDirName` | `{userpf}\<AppName>` (user), `{pf}\<AppName>` (global), `{autopf}\<AppName>` (prefer…) | Suggested install folder ([constants](#constants) allowed) |
+| `DefaultDirName` | `{userpf}\<AppName>` (user), `{pf}\<AppName>` (global), `{autopf}\<AppName>` (prefer…) | Suggested install folder ([constants](#constants) allowed). In the default, characters of `AppName` that a folder name cannot have (`: * ? " < > |`) become `_` |
 | `InstallScope` | `user` | Who the app is installed for. See [Install scope](#install-scope) |
 | `PrivilegesRequired` | | Older form of `InstallScope`: `lowest` = `user`, `admin` = `global`. Used only when `InstallScope` is not set |
 | `MinVersion` | | Lowest Windows version, such as `10.0.19041` (Windows 10 2004) or `10.0.22000` (Windows 11). On older versions setup says so and exits with code 1 |
-| `AddToPath` | | Folders to add to `PATH`, separated by `;`, such as `{app}\bin`. Goes into the user's `PATH`, or the system `PATH` for all-users installs. Removed again on uninstall |
+| `AddToPath` | | Folders to add to `PATH`, separated by `;`, such as `{app}\bin`. Goes into the user's `PATH`, or the system `PATH` for all-users installs. Removed again on uninstall. A folder whose path contains `;` cannot be in `PATH`: setup skips it with a warning |
 | `OutputFile` | `Output\<AppName>Setup.exe` | Where the installer is written. A relative path is relative to the project file, like every path in a project. The folder is created if needed |
 | `LicenseFile` | | `.txt` (UTF-8/UTF-16/ANSI) or `.rtf` shown on a License Agreement page the user must accept |
 | `InfoBeforeFile` | | `.txt` or `.rtf` shown on an Information page |
@@ -66,8 +66,10 @@ Boolean values accept `yes`/`no`, `true`/`false` or `1`/`0`.
 
 ```ini
 Compression=lzma2
-Lzma2Level=9          ; 1-9
-Lzma2Dictionary=128   ; MB, 1-1536
+; 1 (fastest) to 9 (smallest)
+Lzma2Level=9
+; in MB, 1 to 1536
+Lzma2Dictionary=128
 ```
 
 The dictionary decides how far back LZMA2 looks for repeated data, and also
@@ -196,9 +198,16 @@ How components work:
 
 | Flag | Meaning |
 |---|---|
-| `recursesubdirs` | Also include matching files in subfolders, preserving the folder structure |
-| `onlyifdoesntexist` | Don't replace an existing file. Use this for settings files the user may have changed |
+| `recursesubdirs` | Also include matching files in subfolders, preserving the folder structure. Links and junctions are not followed; the build warns about each one, and about folders it cannot read |
+| `onlyifdoesntexist` | Don't replace an existing file. Use this for settings files the user may have changed. Uninstalling still deletes the file, even one that was there before setup; add `uninsneveruninstall` to keep it |
 | `uninsneveruninstall` | Leave the file in place on uninstall, for example user data outside `{app}` |
+
+A default settings file that updates must not replace and uninstalling must
+not delete:
+
+```ini
+Source: "defaults\settings.ini"; DestDir: "{appdata}\MyApp"; Flags: onlyifdoesntexist uninsneveruninstall
+```
 
 If two entries install to the same destination, the later one wins. Files
 keep their modification times. Empty folders are not created.
@@ -256,7 +265,7 @@ runs when the user clicks Finish.
 | `skipifsilent` | postinstall | Do not run in silent mode. Without it, a silent install runs every entry that is not `unchecked` |
 | `runascurrentuser` | postinstall | Keep administrator rights. By default, elevated setups start post-install programs as the original (non-elevated) user, and do not start them at all if that is not possible |
 | `nowait` | during install | Do not wait for the program to finish |
-| `runasoriginaluser` | during install + `nowait` | Start it without administrator rights |
+| `runasoriginaluser` | during install + `nowait` | Start it without administrator rights. Without `nowait` it has no effect: an all-users setup then runs the program with administrator rights, and the build warns about it |
 | `hidewindow` | both | Start the program hidden |
 
 `/NORUN` on the installer's command line skips all `postinstall` entries.
@@ -342,6 +351,13 @@ in the first line above, to give a key its own uninstall flag: for example
 `uninsdeletevalue` on each value plus a key-only entry with
 `uninsdeletekeyifempty`, so the key goes too unless something else has put
 values in it.
+
+`uninsdeletekey` is for a key that only your app uses. On keys that Windows
+or many programs share, such as `Software`, `Software\Microsoft`,
+`Software\Classes` or `Software\Microsoft\Windows\CurrentVersion\Run`, the
+builder warns, and the uninstaller deletes only the value the entry wrote. It
+cannot know about a key that several of your own apps share
+(`Software\My Company`): use `uninsdeletekeyifempty` there.
 
 Registry entries are written after the files, once the installation can no
 longer be rolled back. Without an `unins…` flag, they stay after uninstall.

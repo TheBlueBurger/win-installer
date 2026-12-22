@@ -13,14 +13,17 @@ rem DLLs that are not KnownDLLs load only after wWinMain has limited the DLL sea
 rem to System32, so a DLL planted next to an exe (in Downloads, say) is never used.
 set SAFEDLL=/DEPENDENTLOADFLAG:0x800 /DELAYLOAD:cabinet.dll /DELAYLOAD:bcrypt.dll
 
-rem WebView2 SDK (headers + static loader) for the optional web UI
+rem WebView2 SDK (headers + static loader) for the optional web UI: a pinned
+rem version, checked against its SHA-256. Change both together.
 set "WV2=deps\webview2\build\native"
 set "WV2VER=1.0.2903.40"
+set "WV2SHA=EF128016DD1E51C59178C827ED5B8AA3322C57AFA8675D930F8109505542AD74"
 if not exist "%WV2%\include\WebView2.h" (
     echo Downloading WebView2 SDK %WV2VER%
     if not exist deps\webview2 mkdir deps\webview2
-    curl.exe -sSfL -o deps\webview2\webview2.nupkg https://www.nuget.org/api/v2/package/Microsoft.Web.WebView2/%WV2VER% || exit /b 1
-    tar -xf deps\webview2\webview2.nupkg -C deps\webview2 build/native/include build/native/x64/WebView2LoaderStatic.lib LICENSE.txt || exit /b 1
+    curl.exe -sSfL -o deps\webview2\webview2.nupkg https://www.nuget.org/api/v2/package/Microsoft.Web.WebView2/%WV2VER% || goto :failed
+    certutil -hashfile deps\webview2\webview2.nupkg SHA256 | findstr /i /x "%WV2SHA%" >nul || goto :badwv2
+    tar -xf deps\webview2\webview2.nupkg -C deps\webview2 build/native/include build/native/x64/WebView2LoaderStatic.lib LICENSE.txt || goto :failed
 )
 
 rem LZMA SDK (Compression=lzma2, public domain): the C sources of a pinned
@@ -31,9 +34,9 @@ set "LZMA=deps\lzma-%LZMAVER%\C"
 if not exist "%LZMA%\Lzma2Dec.h" (
     echo Downloading LZMA SDK %LZMAVER%
     if not exist deps\lzma-%LZMAVER% mkdir deps\lzma-%LZMAVER%
-    curl.exe -sSfL -o deps\lzma.7z https://www.7-zip.org/a/lzma%LZMAVER%.7z || exit /b 1
-    certutil -hashfile deps\lzma.7z SHA256 | findstr /i /x "%LZMASHA%" >nul || (echo LZMA SDK download has the wrong SHA-256 & exit /b 1)
-    tar -xf deps\lzma.7z -C deps\lzma-%LZMAVER% C DOC || exit /b 1
+    curl.exe -sSfL -o deps\lzma.7z https://www.7-zip.org/a/lzma%LZMAVER%.7z || goto :failed
+    certutil -hashfile deps\lzma.7z SHA256 | findstr /i /x "%LZMASHA%" >nul || goto :badlzma
+    tar -xf deps\lzma.7z -C deps\lzma-%LZMAVER% C DOC || goto :failed
     del deps\lzma.7z
 )
 rem Two static libraries:
@@ -42,12 +45,12 @@ rem  - lzma_full: encoder (match finder on a second thread), decoder and x86 fil
 if not exist build\lzma%LZMAVER%x_dec mkdir build\lzma%LZMAVER%x_dec
 if not exist build\lzma%LZMAVER%x_full mkdir build\lzma%LZMAVER%x_full
 if not exist build\lzma%LZMAVER%x_dec.lib (
-    cl /nologo /c /O2 /Gy /Gw /MT /Fobuild\lzma%LZMAVER%x_dec\ %LZMA%\LzmaDec.c %LZMA%\Lzma2Dec.c %LZMA%\Bra86.c >nul || exit /b 1
-    lib /nologo /out:build\lzma%LZMAVER%x_dec.lib build\lzma%LZMAVER%x_dec\*.obj || exit /b 1
+    cl /nologo /c /O2 /Gy /Gw /MT /Fobuild\lzma%LZMAVER%x_dec\ %LZMA%\LzmaDec.c %LZMA%\Lzma2Dec.c %LZMA%\Bra86.c >nul || goto :failed
+    lib /nologo /out:build\lzma%LZMAVER%x_dec.lib build\lzma%LZMAVER%x_dec\*.obj || goto :failed
 )
 if not exist build\lzma%LZMAVER%x_full.lib (
-    cl /nologo /c /O2 /Gy /Gw /MT /Fobuild\lzma%LZMAVER%x_full\ %LZMA%\Alloc.c %LZMA%\CpuArch.c %LZMA%\LzFind.c %LZMA%\LzFindMt.c %LZMA%\LzFindOpt.c %LZMA%\LzmaEnc.c %LZMA%\Lzma2Enc.c %LZMA%\MtCoder.c %LZMA%\MtDec.c %LZMA%\7zStream.c %LZMA%\Threads.c %LZMA%\LzmaDec.c %LZMA%\Lzma2Dec.c %LZMA%\Bra86.c >nul || exit /b 1
-    lib /nologo /out:build\lzma%LZMAVER%x_full.lib build\lzma%LZMAVER%x_full\*.obj || exit /b 1
+    cl /nologo /c /O2 /Gy /Gw /MT /Fobuild\lzma%LZMAVER%x_full\ %LZMA%\Alloc.c %LZMA%\CpuArch.c %LZMA%\LzFind.c %LZMA%\LzFindMt.c %LZMA%\LzFindOpt.c %LZMA%\LzmaEnc.c %LZMA%\Lzma2Enc.c %LZMA%\MtCoder.c %LZMA%\MtDec.c %LZMA%\7zStream.c %LZMA%\Threads.c %LZMA%\LzmaDec.c %LZMA%\Lzma2Dec.c %LZMA%\Bra86.c >nul || goto :failed
+    lib /nologo /out:build\lzma%LZMAVER%x_full.lib build\lzma%LZMAVER%x_full\*.obj || goto :failed
 )
 
 if not exist builder.ico powershell -NoProfile -ExecutionPolicy Bypass -File tools\make-icon.ps1 || exit /b 1
@@ -83,3 +86,13 @@ echo [6/7] Building example installer (web UI)
 
 echo [7/7] Building the SetupBuilder installer
 .\SetupBuilderCmd.exe dist\SetupBuilder.setup || exit /b 1
+exit /b 0
+
+rem Labels, because "exit /b 1" inside an if block can still end with exit code 0.
+:badwv2
+echo WebView2 SDK download has the wrong SHA-256
+exit /b 1
+:badlzma
+echo LZMA SDK download has the wrong SHA-256
+:failed
+exit /b 1

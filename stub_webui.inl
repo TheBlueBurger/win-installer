@@ -540,7 +540,7 @@ static std::wstring RunExecJob(ExecJob j) {
     j.file = resolved;
     // Default working directory: the program's folder (not the setup's).
     if (j.cwd.empty() && j.file.find(L'\\') != std::wstring::npos && !IStartsWith(j.file, L"http")) {
-        j.cwd = ParentDir(j.file);
+        j.cwd = FolderOf(j.file);
         if (!j.cwd.empty() && j.cwd.back() == L':') j.cwd += L'\\';
     }
     Log(L"Web UI exec: \"" + j.file + L"\" " + j.args);
@@ -770,13 +770,16 @@ static bool WebMayWrite(const WebCmd& c, const wchar_t* what) {
 
 static void RecordInUninstallLog(const LogRecords& add) {
     if (add.empty()) return;
-    std::wstring dat = g.installDir + L"\\uninstall.dat", err;
+    std::wstring dat = PathIn(g.installDir, L"uninstall.dat"), err;
     // Without an uninstaller (Uninstaller=no) there is no uninstall.dat, and
     // creating one would make /UPDATE and the folder check think the app is
     // installed. Nothing removes the page's changes then.
     if (!cfg.GetBool(L"Uninstaller", true) || !Exists(dat)) return;
     LogRecords entries;
-    ReadUninstallLog(dat, entries);
+    if (ReadUninstallLog(dat, entries) != LogFile::Read) {  // writing it now would lose every other record
+        Log(L"Warning: uninstall.dat could not be read; the uninstaller will not undo this change of the page");
+        return;
+    }
     for (auto& r : add) {
         bool have = false;
         for (auto& e : entries) have |= e.first == r.first && IEquals(e.second, r.second);
@@ -920,7 +923,7 @@ static void HandleWebCommand(WebCmd& c) {
         if (!WebMayWrite(c, L"writeTextFile")) return;
         std::wstring p = WebFilePath(c.args[L"path"].Text());
         if (p.empty()) return WebFail(c, L"writeTextFile needs an absolute path (or one starting with a constant such as {app})");
-        if (IsProtectedPath(p) || IEquals(p, g.installDir + L"\\uninstall.dat") || IEquals(p, g.installDir + L"\\uninstall.exe"))
+        if (IsProtectedPath(p) || IEquals(p, PathIn(g.installDir, L"uninstall.dat")) || IEquals(p, PathIn(g.installDir, L"uninstall.exe")))
             return WebFail(c, L"writeTextFile refuses to write \"" + p + L"\"");
         if (c.args[L"text"].t != JValue::kStr) return WebFail(c, L"writeTextFile: 'text' must be a string");
         std::wstring enc = Lower(c.args[L"encoding"].Text(L"utf8"));
@@ -1147,7 +1150,7 @@ static void HandleWebCommand(WebCmd& c) {
         std::wstring state = c.args[L"state"].Text();
         if (WideToUtf8(state).size() > kMaxPageState) return WebFail(c, L"switchScope: state is larger than 4 KB");
         if (!CanShowWindows()) return WebReply(c, L"{\"ok\":false,\"declined\":false,\"error\":" + JStr(L"Nobody can answer the permission prompt.") + L"}");
-        SwitchJob* j = new SwitchJob{c.id, std::wstring(PathGetArgsW(GetCommandLineW())) + L" /ALLUSERS"};
+        SwitchJob* j = new SwitchJob{c.id, g_logArg + L" " + PathGetArgsW(GetCommandLineW()) + L" /ALLUSERS"};
         if (!state.empty()) j->params += L" /PAGESTATE=" + EncodePageState(state);
         Log(L"The page chose all users: restarting with administrator rights");
         gw.switching = true;
@@ -1522,6 +1525,7 @@ static LRESULT CALLBACK WebWndProc(HWND h, UINT msg, WPARAM wp, LPARAM lp) {
         // nothing, as it asks only before it starts.)
         bool canRetry = gw.cancelled && (gw.uninstallMode || g_st.untouched);
         std::wstring error = g.success || gw.cancelled ? L""
+                           : gw.uninstallMode && !g_uninstError.empty() ? g_uninstError
                            : gw.uninstallMode ? L"Some items could not be removed. You can delete them manually."
                                               : g_st.error;
         WebEvent(L"done", L"{\"success\":" + JBool(g.success) + L",\"cancelled\":" + JBool(gw.cancelled) +

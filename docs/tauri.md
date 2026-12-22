@@ -38,12 +38,16 @@ in the source repository. It needs SetupBuilder 2.8.0 or newer.
 ## What the settings do
 
 ```ini
-InstallScope=preferuser         ; both scopes are possible, "only for me" first
-CustomUIAsksScope=yes           ; the page asks, not a Windows dialog
+; both scopes are possible, "only for me" first
+InstallScope=preferuser
+; the page asks, not a Windows dialog
+CustomUIAsksScope=yes
 DefaultDirName={autopf}\My App
 CustomUI=ui
-CustomUIFallback=no             ; a Tauri app needs WebView2 anyway
-CustomUISilent=yes              ; the page also runs for updates and silent installs
+; a Tauri app needs WebView2 anyway
+CustomUIFallback=no
+; the page also runs for updates and silent installs
+CustomUISilent=yes
 ```
 
 - **The folder** is for new installations. A copy from Tauri's installers is

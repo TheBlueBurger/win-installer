@@ -151,6 +151,7 @@ uninstaller page (see the example in `example\uninstallui`).
 
 If the app does keep a settings file in `{app}`, install the default with
 `Flags: onlyifdoesntexist` so updates don't overwrite the user's changes.
+Uninstalling deletes it, unless you add `uninsneveruninstall`.
 
 ## Changing the project between versions
 

@@ -77,16 +77,38 @@ struct Handle {
     bool ok() const { return h != INVALID_HANDLE_VALUE; }
 };
 
+// Antivirus scanners and indexers briefly open freshly written files, above all
+// executables. Repeats `action` for up to 5 seconds while it fails for that reason.
+// `action` must set the last error when it returns false. Cancelling the build
+// ends the wait, unless `cancel` is null.
+template <class F>
+static bool RetryWhileBusy(const std::atomic<bool>* cancel, F&& action) {
+    for (int attempt = 0;; ++attempt) {
+        if (action()) return true;
+        DWORD e = GetLastError();
+        bool busy = e == ERROR_SHARING_VIOLATION || e == ERROR_LOCK_VIOLATION || e == ERROR_ACCESS_DENIED || e == ERROR_USER_MAPPED_FILE;
+        if (!busy || attempt >= 25) {
+            SetLastError(e);
+            return false;
+        }
+        if (cancel && *cancel) throw BuildError{L"Build cancelled."};
+        Sleep(200);
+    }
+}
+
+// Sets the last error when it returns false.
 static bool ReadAll(const std::wstring& path, std::vector<BYTE>& out) {
     Handle f(CreateFileW(path.c_str(), GENERIC_READ, FILE_SHARE_READ, nullptr, OPEN_EXISTING, 0, nullptr));
     if (!f.ok()) return false;
     LARGE_INTEGER size;
-    if (!GetFileSizeEx(f.h, &size) || size.QuadPart > (1ll << 31)) return false;
+    if (!GetFileSizeEx(f.h, &size)) return false;
+    if (size.QuadPart > (1ll << 31)) { SetLastError(ERROR_FILE_TOO_LARGE); return false; }
     out.resize((size_t)size.QuadPart);
     size_t done = 0;
     while (done < out.size()) {
         DWORD got = 0;
-        if (!ReadFile(f.h, out.data() + done, (DWORD)(out.size() - done), &got, nullptr) || !got) return false;
+        if (!ReadFile(f.h, out.data() + done, (DWORD)(out.size() - done), &got, nullptr)) return false;
+        if (!got) { SetLastError(ERROR_HANDLE_EOF); return false; }  // became shorter meanwhile
         done += got;
     }
     return true;
@@ -344,7 +366,12 @@ std::wstring CheckError(const std::wstring& expr, const std::set<std::wstring>& 
 std::wstring DefaultDirName(const Project& p) {
     std::wstring scope = InstallScope(p);
     const wchar_t* base = scope == L"global" ? L"{pf}\\" : scope == L"user" ? L"{userpf}\\" : L"{autopf}\\";
-    return p.Get(L"DefaultDirName", base + p.Get(L"AppName", L"MyApp"));
+    // Characters no folder name can have would make every default install fail.
+    // "\" and "/" stay: they work (as a subfolder), and installed copies are there.
+    std::wstring name = p.Get(L"AppName", L"MyApp");
+    for (wchar_t& ch : name)
+        if (wcschr(L":*?\"<>|", ch)) ch = L'_';
+    return p.Get(L"DefaultDirName", base + name);
 }
 
 static std::wstring SafeFileName(const std::wstring& s) {
@@ -613,8 +640,14 @@ static const wchar_t* const kDestRoots[] = {L"{app}", L"{tmp}", L"{appdata}", L"
 
 static bool HasWildcard(const std::wstring& s) { return s.find_first_of(L"*?") != std::wstring::npos; }
 
+// `skipped` gets the subfolders whose files are left out, each with the reason.
 static void CollectDir(const std::wstring& dir, const std::wstring& mask, const std::wstring& destRel, bool recurse,
-                       std::vector<FileItem>& out) {
+                       std::vector<FileItem>& out, std::vector<std::wstring>* skipped = nullptr) {
+    auto unreadable = [&](DWORD e) {
+        if (e == ERROR_FILE_NOT_FOUND || e == ERROR_NO_MORE_FILES) return false;  // just no match
+        if (skipped) skipped->push_back(L"\"" + dir + L"\" could not be read completely (" + ErrText(e) + L")");
+        return true;
+    };
     WIN32_FIND_DATAW fd;
     HANDLE h = FindFirstFileExW((dir + L"\\" + mask).c_str(), FindExInfoBasic, &fd, FindExSearchNameMatch, nullptr,
                                 FIND_FIRST_EX_LARGE_FETCH);
@@ -624,20 +657,29 @@ static void CollectDir(const std::wstring& dir, const std::wstring& mask, const 
             out.push_back({dir + L"\\" + fd.cFileName, destRel.empty() ? fd.cFileName : destRel + L"\\" + fd.cFileName,
                            ((ULONGLONG)fd.nFileSizeHigh << 32) | fd.nFileSizeLow, fd.ftLastWriteTime});
         } while (FindNextFileW(h, &fd));
+        DWORD e = GetLastError();
         FindClose(h);
+        if (unreadable(e)) return;
+    } else if (unreadable(GetLastError())) {
+        return;
     }
     if (!recurse) return;
     h = FindFirstFileExW((dir + L"\\*").c_str(), FindExInfoBasic, &fd, FindExSearchLimitToDirectories, nullptr,
                          FIND_FIRST_EX_LARGE_FETCH);
-    if (h == INVALID_HANDLE_VALUE) return;
+    if (h == INVALID_HANDLE_VALUE) { unreadable(GetLastError()); return; }
     do {
         if (!(fd.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) || !wcscmp(fd.cFileName, L".") || !wcscmp(fd.cFileName, L".."))
             continue;
-        if (fd.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT) continue;
+        if (fd.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT) {
+            if (skipped) skipped->push_back(L"\"" + dir + L"\\" + fd.cFileName + L"\" is a link or junction, which is not followed");
+            continue;
+        }
         CollectDir(dir + L"\\" + fd.cFileName, mask, destRel.empty() ? fd.cFileName : destRel + L"\\" + fd.cFileName,
-                   true, out);
+                   true, out, skipped);
     } while (FindNextFileW(h, &fd));
+    DWORD e = GetLastError();
     FindClose(h);
+    unreadable(e);
 }
 
 // The destination inside the payload: relative to {app} ("data\sub"), or
@@ -653,11 +695,16 @@ static std::wstring DestRelative(const FileEntry& e) {
              Where(e.line, L"[Files]", e.source).c_str());
     std::wstring rel = dest.substr(root.size());
     std::replace(rel.begin(), rel.end(), L'/', L'\\');
-    while (!rel.empty() && rel[0] == L'\\') rel.erase(0, 1);
-    while (!rel.empty() && rel.back() == L'\\') rel.pop_back();
-    for (auto& part : Split(rel, L'\\'))
+    // Spelled as setup spells it when unpacking ("a\\b" and "a\.\b" are "a\b"):
+    // it finds a file's Flags, Check and Components by this path.
+    std::wstring clean;
+    for (auto& part : Split(rel, L'\\')) {
+        if (part.empty() || part == L".") continue;
         if (part == L".." || part.find_first_of(L":{}") != std::wstring::npos)
             Fail(L"%s: invalid DestDir", Where(e.line, L"[Files]", e.source).c_str());
+        clean += (clean.empty() ? L"" : L"\\") + part;
+    }
+    rel = clean;
     if (root == L"{app}") return rel;
     root = Lower(root);
     return rel.empty() ? root : root + L"\\" + rel;
@@ -665,7 +712,7 @@ static std::wstring DestRelative(const FileEntry& e) {
 
 static std::wstring DestDisplay(const std::wstring& dest) { return dest[0] == L'{' ? dest : L"{app}\\" + dest; }
 
-static std::vector<FileItem> CollectFiles(const Project& p) {
+static std::vector<FileItem> CollectFiles(const Project& p, std::vector<std::wstring>* skipped = nullptr) {
     std::vector<FileItem> files;
     for (auto& e : p.files) {
         std::wstring where = Where(e.line, L"[Files]", e.source);
@@ -677,7 +724,9 @@ static std::vector<FileItem> CollectFiles(const Project& p) {
             std::wstring dir = ParentDir(full);
             if (HasWildcard(dir)) Fail(L"%s: wildcards are only allowed in the file name part of Source", where.c_str());
             if (!IsDir(dir)) Fail(L"%s: source folder not found: %s", where.c_str(), dir.c_str());
-            CollectDir(dir, full.substr(dir.size() + 1), rel, e.recurse, files);
+            size_t had = skipped ? skipped->size() : 0;
+            CollectDir(dir, full.substr(dir.size() + 1), rel, e.recurse, files, skipped);
+            for (size_t i = had; skipped && i < skipped->size(); ++i) (*skipped)[i] = where + L": " + (*skipped)[i];
         } else if (IsDir(full)) {
             Fail(L"%s: \"%s\" is a folder; use \"%s\\*\" with recursesubdirs", where.c_str(), e.source.c_str(), e.source.c_str());
         } else {
@@ -689,6 +738,10 @@ static std::vector<FileItem> CollectFiles(const Project& p) {
                              ((ULONGLONG)ad.nFileSizeHigh << 32) | ad.nFileSizeLow, ad.ftLastWriteTime});
         }
         if (files.size() == before) Fail(L"%s: no files match \"%s\"", where.c_str(), e.source.c_str());
+        // A name in {app} that starts with "{" would be taken for a root such as {tmp}.
+        if (rel.empty())
+            for (size_t i = before; i < files.size(); ++i)
+                if (files[i].dest[0] == L'{') files[i].dest = L"{app}\\" + files[i].dest;
         std::wstring comps = e.components;
         std::replace(comps.begin(), comps.end(), L',', L' ');
         std::wstring normalized;
@@ -809,15 +862,17 @@ public:
     // Slices are written as "<name>-N.bin.tmp", so a failed or cancelled build leaves
     // the previous installer and its slices intact. Called once the new .exe is
     // in place: gives the slices their names and deletes old ones beyond them.
+    // Not interrupted by Cancel: stopping halfway would leave the .exe without its data.
     void Commit() {
-        committed_ = true;
         for (auto& f : files_)
-            if (!MoveFileExW((f + L".tmp").c_str(), f.c_str(), MOVEFILE_REPLACE_EXISTING))
-                Fail(L"Cannot write \"%s\": %s", f.c_str(), ErrText(GetLastError()).c_str());
+            if (!RetryWhileBusy(nullptr, [&] { return MoveFileExW((f + L".tmp").c_str(), f.c_str(), MOVEFILE_REPLACE_EXISTING) != 0; }))
+                Fail(L"Cannot write \"%s\": %s\nThe new installer does not work without this file. Close programs that use it, then build again.",
+                     f.c_str(), ErrText(GetLastError()).c_str());
+        committed_ = true;
         for (size_t i = files_.size() + 1;; ++i) {
             std::wstring stale = prefix_ + L"-" + std::to_wstring(i) + L".bin";
             if (GetFileAttributesW(stale.c_str()) == INVALID_FILE_ATTRIBUTES) break;
-            if (!DeleteFileW(stale.c_str())) Fail(L"Cannot delete old data file \"%s\": %s", stale.c_str(), ErrText(GetLastError()).c_str());
+            if (!RetryWhileBusy(nullptr, [&] { return DeleteFileW(stale.c_str()) != 0; })) Fail(L"Cannot delete old data file \"%s\": %s", stale.c_str(), ErrText(GetLastError()).c_str());
         }
     }
     bool External() const { return external_; }
@@ -1731,17 +1786,19 @@ static BOOL CALLBACK CollectNamesForDelete(HMODULE m, LPCWSTR type, LPWSTR name,
     return TRUE;
 }
 
-static void WriteResources(const std::wstring& exe, const std::vector<NewRes>& add) {
+static void WriteResources(const std::wstring& exe, const std::vector<NewRes>& add, const std::atomic<bool>* cancel) {
     std::vector<ExistingRes> old;  // the stub's own manifest, version info and icons
-    HMODULE m = LoadLibraryExW(exe.c_str(), nullptr, LOAD_LIBRARY_AS_DATAFILE | LOAD_LIBRARY_AS_IMAGE_RESOURCE);
-    if (!m) Fail(L"Cannot open \"%s\": %s", exe.c_str(), ErrText(GetLastError()).c_str());
+    HMODULE m = nullptr;
+    if (!RetryWhileBusy(cancel, [&] { return (m = LoadLibraryExW(exe.c_str(), nullptr, LOAD_LIBRARY_AS_DATAFILE | LOAD_LIBRARY_AS_IMAGE_RESOURCE)) != nullptr; }))
+        Fail(L"Cannot open \"%s\": %s", exe.c_str(), ErrText(GetLastError()).c_str());
     for (LPCWSTR t : {RT_MANIFEST, RT_VERSION, RT_ICON, RT_GROUP_ICON})
         EnumResourceNamesW(m, t, CollectNamesForDelete, (LONG_PTR)&old);
     FreeLibrary(m);
 
     for (int attempt = 0;; ++attempt) {
-        HANDLE h = BeginUpdateResourceW(exe.c_str(), FALSE);
-        if (!h) Fail(L"Cannot update \"%s\": %s", exe.c_str(), ErrText(GetLastError()).c_str());
+        HANDLE h = nullptr;
+        if (!RetryWhileBusy(cancel, [&] { return (h = BeginUpdateResourceW(exe.c_str(), FALSE)) != nullptr; }))
+            Fail(L"Cannot update \"%s\": %s", exe.c_str(), ErrText(GetLastError()).c_str());
         for (auto& r : old) UpdateResourceW(h, r.type, ResName(r.name), r.lang, nullptr, 0);
         for (auto& r : add)
             if (!UpdateResourceW(h, r.type, ResName(r.name), kResLang, (LPVOID)r.data.data(), (DWORD)r.data.size())) {
@@ -1752,6 +1809,7 @@ static void WriteResources(const std::wstring& exe, const std::vector<NewRes>& a
         if (EndUpdateResourceW(h, FALSE)) return;
         DWORD e = GetLastError();
         if (attempt >= 10) Fail(L"Cannot write \"%s\": %s", exe.c_str(), ErrText(e).c_str());
+        if (cancel && *cancel) throw BuildError{L"Build cancelled."};
         Sleep(300);  // antivirus scanners briefly lock freshly written executables
     }
 }
@@ -2048,6 +2106,9 @@ BuildResult Build(const Project& p, const std::wstring& outputOverride, const Bu
         if (scope != L"user" && (IStartsWith(Trim(r.file), L"{src}") || IStartsWith(Trim(r.workDir), L"{src}")))
             log(L"Warning: " + w + L": an all-users setup does not run programs from {src} (the folder it was started from, "
                 L"often Downloads) unless users cannot change that folder. Put the program in [Files] with DestDir: {tmp}");
+        if (scope != L"user" && HasFlag(r.flags, L"runasoriginaluser") && !HasFlag(r.flags, L"nowait") && !HasFlag(r.flags, L"postinstall"))
+            log(L"Warning: " + w + L": runasoriginaluser has no effect without nowait, so an all-users setup runs this program with "
+                L"administrator rights. Add nowait to start it without them");
         RunEntry e = r;
         e.components = normComps(r.components, w);
         cfg.run.push_back(e);
@@ -2105,6 +2166,9 @@ BuildResult Build(const Project& p, const std::wstring& outputOverride, const Bu
                 Fail(L"%s: ValueData must be a number (decimal or 0x hex) for %s", w.c_str(), r.type.c_str());
         }
         CheckFlags(r.flags, w, {L"uninsdeletevalue", L"uninsdeletekey", L"uninsdeletekeyifempty", L"createvalueifdoesntexist"});
+        if (HasFlag(r.flags, L"uninsdeletekey") && IsSharedRegKey(r.subkey))
+            log(L"Warning: " + w + L": other programs or Windows keep their settings in this key too, so the uninstaller does not delete it, "
+                L"only the value this entry writes. Use uninsdeletekey on a key of your own, such as Software\\" + appName);
         validateCheck(r.check, w);
         r.components = normComps(r.components, w);
         cfg.registry.push_back(r);
@@ -2159,7 +2223,15 @@ BuildResult Build(const Project& p, const std::wstring& outputOverride, const Bu
 
     // ---- [Files] ----------------------------------------------------------
     if (p.files.empty()) Fail(L"[Files] is empty; there is nothing to install");
-    std::vector<FileItem> files = CollectFiles(p);
+    auto warnSkipped = [&](const std::vector<std::wstring>& skipped) {
+        const size_t kShown = 10;  // a folder of packages can hold thousands of links
+        for (size_t i = 0; i < skipped.size() && i < kShown; ++i)
+            log(L"Warning: " + skipped[i] + L". Its files are not in the installer");
+        if (skipped.size() > kShown) log(L"Warning: " + std::to_wstring(skipped.size() - kShown) + L" more folders were skipped");
+    };
+    std::vector<std::wstring> skipped;
+    std::vector<FileItem> files = CollectFiles(p, &skipped);
+    warnSkipped(skipped);
     ULONGLONG filesSize = 0;
     std::wstring unYes = Lower(p.Get(L"Uninstaller", L"yes"));
     bool hasUninstaller = unYes == L"yes" || unYes == L"true" || unYes == L"1";
@@ -2318,7 +2390,10 @@ BuildResult Build(const Project& p, const std::wstring& outputOverride, const Bu
         while (uiDir.size() > 3 && uiDir.back() == L'\\') uiDir.pop_back();
         if (!IsDir(uiDir)) Fail(L"%s: %s web UI folder not found: %s", at(key).c_str(), what, uiDir.c_str());
         std::vector<FileItem> uiFiles;
-        CollectDir(uiDir, L"*", L"", true, uiFiles);
+        std::vector<std::wstring> uiSkipped;
+        CollectDir(uiDir, L"*", L"", true, uiFiles, &uiSkipped);
+        for (auto& x : uiSkipped) x = at(key) + L": " + x;
+        warnSkipped(uiSkipped);
         bool hasIndex = false;
         for (auto& f : uiFiles) hasIndex |= IEquals(f.dest, L"index.html");
         if (!hasIndex) Fail(L"%s: the %s web UI folder must contain index.html: %s", at(key).c_str(), what, uiDir.c_str());
@@ -2447,12 +2522,13 @@ BuildResult Build(const Project& p, const std::wstring& outputOverride, const Bu
         unStrings[1].second = appName + L" Uninstaller";
         unStrings[4].second = L"uninstall.exe";
         unRes.push_back({RT_VERSION, L"#1", BuildVersionInfo(appVersion, unStrings)});
-        WriteResources(un.path, unRes);
+        WriteResources(un.path, unRes, cb.cancel);
         // Signed before it is embedded: a signature added to the finished
         // installer cannot reach the uninstall.exe inside it.
         if (!cb.signTool.empty()) SignFile(cb.signTool, un.path, L"uninstall.exe", cb);
         std::vector<BYTE> bytes;
-        if (!ReadAll(un.path, bytes)) Fail(L"Cannot read \"%s\"", un.path.c_str());
+        if (!RetryWhileBusy(cb.cancel, [&] { return ReadAll(un.path, bytes); }))
+            Fail(L"Cannot read \"%s\": %s", un.path.c_str(), ErrText(GetLastError()).c_str());
         // Packed against the installer's own program, icons and web UI.
         std::vector<BYTE> stub = StubBytes(installerWeb, false);
         if (!AddProgramContext(stub.data(), std::min(stub.size(), kStubHead), stubContext)) Fail(L"The installer runtime cannot be read.");
@@ -2469,10 +2545,11 @@ BuildResult Build(const Project& p, const std::wstring& outputOverride, const Bu
     TempFile tmp{output + L".tmp.exe"};
     WriteStub(tmp.path, installerWeb, false);
     if (!installerWeb) log(L"Installer runtime: classic UI only (no WebView2)");
-    WriteResources(tmp.path, res);
+    WriteResources(tmp.path, res, cb.cancel);
     if (!stubContext.empty()) {  // setup reads its program code from the finished file
         std::vector<BYTE> file, ctx;
-        if (!ReadAll(tmp.path, file) || !AddProgramContext(file.data(), std::min(file.size(), kStubHead), ctx) || ctx != stubContext)
+        if (!RetryWhileBusy(cb.cancel, [&] { return ReadAll(tmp.path, file); })) Fail(L"Cannot read \"%s\": %s", tmp.path.c_str(), ErrText(GetLastError()).c_str());
+        if (!AddProgramContext(file.data(), std::min(file.size(), kStubHead), ctx) || ctx != stubContext)
             Fail(L"The installer runtime changed while its resources were written.");
     }
 
@@ -2485,8 +2562,12 @@ BuildResult Build(const Project& p, const std::wstring& outputOverride, const Bu
     ULONGLONG payloadSize;
     std::vector<std::wstring> sliceFiles;
     {
-        Handle out(CreateFileW(tmp.path.c_str(), GENERIC_READ | GENERIC_WRITE, 0, nullptr, OPEN_EXISTING, 0, nullptr));
-        if (!out.ok()) Fail(L"Cannot open \"%s\": %s", tmp.path.c_str(), ErrText(GetLastError()).c_str());
+        Handle out;
+        if (!RetryWhileBusy(cb.cancel, [&] {
+                out.h = CreateFileW(tmp.path.c_str(), GENERIC_READ | GENERIC_WRITE, 0, nullptr, OPEN_EXISTING, 0, nullptr);
+                return out.ok();
+            }))
+            Fail(L"Cannot open \"%s\": %s", tmp.path.c_str(), ErrText(GetLastError()).c_str());
         LARGE_INTEGER zero = {}, end;
         SetFilePointerEx(out.h, zero, &end, FILE_END);
         ULONGLONG total = filesSize + files.size() * 1536ull + 1024;
@@ -2515,7 +2596,7 @@ BuildResult Build(const Project& p, const std::wstring& outputOverride, const Bu
             if (cb.cancel && *cb.cancel) Fail(L"Build cancelled.");
             SignFile(cb.signTool, tmp.path, L"the installer", cb);
         }
-        if (!MoveFileExW(tmp.path.c_str(), output.c_str(), MOVEFILE_REPLACE_EXISTING))
+        if (!RetryWhileBusy(cb.cancel, [&] { return MoveFileExW(tmp.path.c_str(), output.c_str(), MOVEFILE_REPLACE_EXISTING) != 0; }))
             Fail(L"Cannot write \"%s\" (is it running?): %s", output.c_str(), ErrText(GetLastError()).c_str());
         tmp.path.clear();
         sink.Commit();

@@ -1924,6 +1924,7 @@ static void OpenProject(const std::wstring& path) {
     }
     AddRecent(g.proj.path);
     g.dirty = false;
+    g.lastOutput.clear();  // that was the previous project's installer
     SetWindowTextW(g.log, L"");
     SendMessageW(g.progress, PBM_SETPOS, 0, 0);
     EnableWindow(GetDlgItem(g.main, IDC_TEST), FALSE);
@@ -2161,7 +2162,7 @@ static INT_PTR CALLBACK MainProc(HWND h, UINT msg, WPARAM wp, LPARAM lp) {
             break;
         }
         case ID_HELP_ABOUT:
-            MessageBoxW(h, L"SetupBuilder 2.8.2\n\nBuilds Windows installers with a classic setup wizard, LZMS or LZMA2 "
+            MessageBoxW(h, L"SetupBuilder 2.8.3\n\nBuilds Windows installers with a classic setup wizard, LZMS or LZMA2 "
                            L"compression, shortcuts, post-install programs, an uninstaller and an entry in "
                            L"Settings > Apps.\n\nCommand-line compiler: SetupBuilderCmd.exe <project.setup>",
                         L"About SetupBuilder", MB_OK | MB_ICONINFORMATION);

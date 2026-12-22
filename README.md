@@ -90,7 +90,8 @@ Requirements:
 - Visual Studio 2022 or later with the **Desktop development with C++**
   workload (MSVC and the Windows SDK). `build.cmd` finds it with `vswhere`.
 - `curl` and `tar`, which are built into Windows 10 and later. They are used
-  once to download the Microsoft Edge WebView2 SDK from NuGet into `deps\`.
+  once to download the Microsoft Edge WebView2 SDK from NuGet into `deps\`,
+  which is checked against a pinned SHA-256.
 
 ```bat
 build.cmd
@@ -210,7 +211,7 @@ Installers built with SetupBuilder accept:
 | `/P` | Passive, as the updaters of some frameworks pass it: like `/S`, but a web UI with `CustomUISilent=yes` can show its progress |
 | `/DIR="path"` | Install folder (default: the previous installation's folder, else `DefaultDirName`) |
 | `/NORUN` | Skip post-install programs |
-| `/LOG="file"` | Write a detailed log (also records web UI script errors) |
+| `/LOG="file"` | Write a detailed log (also records web UI script errors). A relative path is relative to the current folder |
 | `/WAITPID=pid` | First wait, up to 60 seconds, for that process to exit (see [Updating from the app](#updating-from-the-app)) |
 | `/UPDATE` | Only update an existing installation. If the app is not installed, setup installs nothing and exits with code `3` |
 | `/ALLUSERS`, `/CURRENTUSER` | Install for all users or only the current user, when the setup lets the user choose (`InstallScope=preferuser` or `preferglobal`) |

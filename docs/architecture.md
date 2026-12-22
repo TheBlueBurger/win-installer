@@ -174,7 +174,10 @@ Before this, at startup, `CheckDowngrade` compares `AppVersion` with the
 `DisplayVersion` of the Settings > Apps entry. For an older version it asks
 (interactive) or exits with code 4 (silent, without `/ALLOWDOWNGRADE`).
 
-1. Create the install folder. Delete `_setup_backup.<pid>` folders left by
+1. Read the `uninstall.dat` of an existing installation. If it is there but
+   cannot be read (after waiting up to 3 seconds for a brief lock), setup
+   fails before changing anything: a new list without the old records would
+   forget what is installed. Create the install folder. Delete `_setup_backup.<pid>` folders left by
    setups that are no longer running. On an update, ask the Restart Manager
    which programs have files of the existing installation open (the `F`
    records of `uninstall.dat` inside the install folder) and offer to close
@@ -361,7 +364,13 @@ entirely.
   - `N` (remove a folder from `PATH`)
 
 The uninstaller undoes these first: values, then key trees, then empty keys,
-deepest first. Then it removes the files.
+deepest first. Then it removes the files. It never deletes the key tree of a
+key that Windows or many programs share (`IsSharedRegKey`), also when an
+older setup recorded one.
+
+If `uninstall.dat` cannot be read or has no records, the uninstaller fails
+(exit code 1) without removing anything, itself included, so the user can try
+again.
 
 The uninstaller cannot delete itself while it is running, so it works in two
 stages:

@@ -15,12 +15,17 @@ In the project file (or the **Web UI** tab in SetupBuilder):
 
 ```ini
 [Setup]
-CustomUI=webui                  ; installer page: folder containing index.html (+ css/js/images/fonts)
-CustomUISize=760x500            ; window client size at 100% scaling (default 640x460)
-UninstallCustomUI=uninstallui   ; uninstaller page (packed into uninstall.exe)
-UninstallCustomUISize=640x440   ; default: same as CustomUISize
-CustomUIFallback=yes            ; yes: use the classic UI if WebView2 is unavailable
-                                ; no:  require WebView2 (setup offers to download it)
+; installer page: folder containing index.html (+ css/js/images/fonts)
+CustomUI=webui
+; window client size at 100% scaling (default 640x460)
+CustomUISize=760x500
+; uninstaller page (packed into uninstall.exe)
+UninstallCustomUI=uninstallui
+; default: same as CustomUISize
+UninstallCustomUISize=640x440
+; yes: use the classic UI if WebView2 is unavailable
+; no:  require WebView2 (setup offers to download it)
+CustomUIFallback=yes
 ```
 
 * With no `CustomUI`, setup always uses the classic wizard. With no

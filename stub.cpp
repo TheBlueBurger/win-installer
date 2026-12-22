@@ -105,6 +105,7 @@ struct InstallState {
     // Lower-case paths of files and shortcuts that belong to components that are
     // not selected; removed if a previous installation had them.
     std::set<std::wstring> deselected;
+    std::vector<std::pair<wchar_t, std::wstring>> oldLog;      // uninstall.dat of the installation being updated
     std::vector<std::pair<wchar_t, std::wstring>> logEntries;  // uninstall.dat as written
     bool logDirty = false;                                     // logEntries changed after writing
     std::vector<std::wstring> warnings;
@@ -121,7 +122,6 @@ static struct {
     std::vector<HWND> runChecks;   std::vector<size_t> runEntry;
     HFONT font, bold, title;
     HICON iconBig, iconSmall, iconPanel;
-    HBRUSH white;
     COLORREF wizColor = RGB(0, 90, 180);
     UINT dpi = 96;
     std::vector<int> pages;
@@ -141,6 +141,7 @@ static struct {
     ULONGLONG requiredBytes = 0, payloadBytes = 0;  // requiredBytes: for the selected components
     std::map<std::wstring, bool> compSel;  // [Components] name -> selected
     std::set<std::wstring> compInstalled;  // components the existing installation has
+    std::wstring compUnknownDir;           // the folder whose uninstall.dat could not be read for them
     HWND comps = nullptr;                  // Select Components list (classic wizard)
     bool compsLoading = false;
 } g;
@@ -203,6 +204,19 @@ static bool DirHasEntries(const std::wstring& p) {
 static std::wstring ParentDir(const std::wstring& p) {
     size_t s = p.find_last_of(L'\\');
     return s == std::wstring::npos ? std::wstring() : p.substr(0, s);
+}
+
+// The same as a folder to start a program in: "D:\" for "D:\app.exe". Without
+// the backslash, "D:" means whatever folder is current on that drive.
+static std::wstring FolderOf(const std::wstring& p) {
+    std::wstring d = ParentDir(p);
+    return d.size() == 2 && d[1] == L':' ? d + L"\\" : d;
+}
+
+// "C:\App" + "x" -> "C:\App\x", and "D:\" + "x" -> "D:\x": an app can be installed
+// in a drive root, the only folder whose path ends with a backslash.
+static std::wstring PathIn(const std::wstring& dir, const std::wstring& name) {
+    return dir + (!dir.empty() && dir.back() == L'\\' ? L"" : L"\\") + name;
 }
 
 // Creates every missing directory along `path`, recording the ones it made.
@@ -601,10 +615,11 @@ static bool ChainCannotBeReplaced(const std::wstring& dir) {
 }
 
 // "C:\App\..\Windows\x" -> "c:\windows\x". Empty for device paths (\\?\, \\.\).
+// "D:" is the drive root here, not the current folder of that drive.
 static std::wstring CanonicalPath(const std::wstring& p) {
     if (IStartsWith(p, L"\\\\?\\") || IStartsWith(p, L"\\\\.\\") || IStartsWith(p, L"\\??\\")) return L"";
     wchar_t buf[MAX_PATH * 4];
-    DWORD n = GetFullPathNameW(p.c_str(), ARRAYSIZE(buf), buf, nullptr);
+    DWORD n = GetFullPathNameW((p.size() == 2 && p[1] == L':' ? p + L"\\" : p).c_str(), ARRAYSIZE(buf), buf, nullptr);
     if (!n || n >= ARRAYSIZE(buf)) return L"";
     std::wstring r = Lower(buf);
     while (r.size() > 3 && r.back() == L'\\') r.pop_back();
@@ -614,7 +629,9 @@ static std::wstring CanonicalPath(const std::wstring& p) {
 // True when `path` is inside `dir` (after resolving "." and ".."), not `dir` itself.
 static bool IsInside(const std::wstring& path, const std::wstring& dir) {
     std::wstring p = CanonicalPath(path), d = CanonicalPath(dir);
-    return !p.empty() && !d.empty() && p.size() > d.size() + 1 && p.compare(0, d.size(), d) == 0 && p[d.size()] == L'\\';
+    if (p.empty() || d.empty()) return false;
+    d = PathIn(d, L"");
+    return p.size() > d.size() && p.compare(0, d.size(), d) == 0;
 }
 
 static std::wstring ConstantValue(const std::wstring& name) {
@@ -665,8 +682,11 @@ static std::wstring ExpandConstants(const std::wstring& s) {
         if (i + 1 < s.size() && s[i + 1] == L'{') { out += L'{'; ++i; continue; }
         size_t close = s.find(L'}', i);
         if (close == std::wstring::npos) { out += s.substr(i); break; }
-        out += ConstantValue(s.substr(i + 1, close - i - 1));
+        std::wstring value = ConstantValue(s.substr(i + 1, close - i - 1));
+        out += value;
         i = close;
+        // {app}\x in a drive root is D:\x, not D:\\x
+        if (!value.empty() && value.back() == L'\\' && i + 1 < s.size() && s[i + 1] == L'\\') ++i;
     }
     return out;
 }
@@ -888,7 +908,7 @@ static bool ShellExecuteAsUser(const std::wstring& file, const std::wstring& par
 
 static bool Execute(const RunEntry& e, bool wait, bool asOriginalUser, std::wstring& err) {
     std::wstring file = ExpandConstants(e.file), params = ExpandConstants(e.params), dir = ExpandConstants(e.workDir);
-    if (dir.empty()) dir = file.find(L'\\') != std::wstring::npos ? ParentDir(file) : g.installDir;
+    if (dir.empty()) dir = file.find(L'\\') != std::wstring::npos ? FolderOf(file) : g.installDir;
     int show = HasFlag(e.flags, L"hidewindow") ? SW_HIDE : SW_SHOWNORMAL;
     Log(L"Executing: \"" + file + L"\" " + params);
 
@@ -896,7 +916,7 @@ static bool Execute(const RunEntry& e, bool wait, bool asOriginalUser, std::wstr
     // changed by the user. Elevated, a program from there (or a bare name looked
     // up in it as the working folder) could have been swapped: not started.
     if (g.elevated && !(asOriginalUser && !wait)) {
-        bool fromSrc = IsInside(file, g.exeDir) || IEquals(dir, g.exeDir) || IsInside(dir, g.exeDir);
+        bool fromSrc = IsInside(file, g.exeDir) || CanonicalPath(dir) == CanonicalPath(g.exeDir) || IsInside(dir, g.exeDir);
         if (fromSrc && !(IsAdminOnly(g.exeDir) && ChainCannotBeReplaced(g.exeDir))) {
             err = L"Not started with administrator rights, because users can change the folder it is in:\n" + file;
             Log(L"Not started: " + g.exeDir + L" can be changed by users");
@@ -1101,7 +1121,7 @@ static bool BackupBeforeWrite(InstallState& st, const std::wstring& path, std::w
     if (h == INVALID_HANDLE_VALUE) return false;
     CloseHandle(h);
     if (st.backupDir.empty()) {
-        std::wstring dir = st.dir + L"\\" + kBackupPrefix + std::to_wstring(GetCurrentProcessId());
+        std::wstring dir = PathIn(st.dir, kBackupPrefix) + std::to_wstring(GetCurrentProcessId());
         DWORD e;
         if (!EnsureDir(dir, nullptr, e)) {
             err = L"Unable to create the folder:\n" + dir + L"\n\n" + ErrText(e);
@@ -1119,6 +1139,25 @@ static bool BackupBeforeWrite(InstallState& st, const std::wstring& path, std::w
         return false;
     }
     st.backups.push_back({path, saved, attrs});
+    return true;
+}
+
+// Puts the file saved last back, when what should replace it could not be made
+// and setup goes on without it.
+static bool RestoreLastBackup(InstallState& st) {
+    auto& b = st.backups.back();
+    for (int tries = 0; !MoveFileExW(b.saved.c_str(), b.original.c_str(), MOVEFILE_COPY_ALLOWED | MOVEFILE_REPLACE_EXISTING);) {
+        DWORD e = GetLastError();
+        if ((e == ERROR_SHARING_VIOLATION || e == ERROR_LOCK_VIOLATION || e == ERROR_ACCESS_DENIED) && WaitForBriefLock(tries)) continue;
+        Log(L"Could not restore " + b.original + L": " + ErrText(e));
+        return false;
+    }
+    SetFileAttributesW(b.original.c_str(), b.attrs);
+    st.backups.pop_back();
+    if (st.backups.empty()) {  // or the empty folder would stay: FinishUpdate looks only at the backups
+        RemoveDirectoryW(st.backupDir.c_str());
+        st.backupDir.clear();
+    }
     return true;
 }
 
@@ -1332,10 +1371,12 @@ private:
     enum class Dest { App, Tmp, Outside };
 
     // A payload path is relative to {app}, or starts with one of the roots the
-    // builder allows ("{appdata}\MyApp\x.ini").
+    // builder allows ("{appdata}\MyApp\x.ini"). "{app}\" comes only before a name
+    // in {app} that itself starts with "{".
     bool MapPath(const std::wstring& rel, std::wstring& full, Dest& kind) {
-        if (rel[0] != L'{') {
-            full = st_.dir + L"\\" + rel;
+        bool inApp = IStartsWith(rel, L"{app}\\");
+        if (rel[0] != L'{' || inApp) {
+            full = PathIn(st_.dir, inApp ? rel.substr(6) : rel);
             kind = Dest::App;
             return true;
         }
@@ -1824,7 +1865,7 @@ static HRESULT CreateLink(const std::wstring& lnk, const ShortcutEntry& s) {
     HRESULT hr = CoCreateInstance(CLSID_ShellLink, nullptr, CLSCTX_INPROC_SERVER, IID_PPV_ARGS(&link));
     if (FAILED(hr)) return hr;
     std::wstring target = ExpandConstants(s.target);
-    std::wstring dir = s.workDir.empty() ? ParentDir(target) : ExpandConstants(s.workDir);
+    std::wstring dir = s.workDir.empty() ? FolderOf(target) : ExpandConstants(s.workDir);
     link->SetPath(target.c_str());
     if (!s.params.empty()) link->SetArguments(ExpandConstants(s.params).c_str());
     link->SetWorkingDirectory(dir.c_str());
@@ -1869,12 +1910,12 @@ static bool WriteAppsListEntry(const InstallState& st, std::wstring& err) {
     };
     auto dw = [&](const wchar_t* name, DWORD v) { RegSetValueExW(k, name, 0, REG_DWORD, (const BYTE*)&v, sizeof(v)); };
 
-    std::wstring uninst = st.dir + L"\\uninstall.exe";
+    std::wstring uninst = PathIn(st.dir, L"uninstall.exe");
     // Use the first installed program a shortcut points to as the list icon; fall back to the uninstaller.
     std::wstring icon = uninst;
     for (auto& sc : cfg.shortcuts) {
         std::wstring t = ExpandConstants(sc.target);
-        if (t.size() > 4 && IEquals(t.substr(t.size() - 4), L".exe") && IStartsWith(t, st.dir + L"\\") && Exists(t)) { icon = t; break; }
+        if (t.size() > 4 && IEquals(t.substr(t.size() - 4), L".exe") && IStartsWith(t, PathIn(st.dir, L"")) && Exists(t)) { icon = t; break; }
     }
     SYSTEMTIME now;
     GetLocalTime(&now);
@@ -1905,7 +1946,9 @@ static void RemoveAppsListEntry(const std::wstring& recorded) {
     std::wstring sub = recorded.substr(5);
     std::wstring cmd = ReadRegString(root, sub, L"UninstallString");
     if (cmd.empty()) return;
-    if (!IStartsWith(sp::Trim(cmd), L"\"" + g.installDir + L"\\uninstall.exe\"")) {
+    // Installers built with 2.8.2 and earlier registered "D:\\uninstall.exe" for an app in a drive root.
+    if (!IStartsWith(sp::Trim(cmd), L"\"" + PathIn(g.installDir, L"uninstall.exe") + L"\"") &&
+        !IStartsWith(sp::Trim(cmd), L"\"" + g.installDir + L"\\uninstall.exe\"")) {
         Log(L"Apps list entry now belongs to another installation; left in place: " + recorded);
         return;
     }
@@ -1913,17 +1956,52 @@ static void RemoveAppsListEntry(const std::wstring& recorded) {
     Log((s == ERROR_SUCCESS ? L"Removed Apps list entry: " : L"Could not remove Apps list entry: ") + recorded);
 }
 
-static void ReadUninstallLog(const std::wstring& path, std::vector<std::pair<wchar_t, std::wstring>>& out) {
-    HANDLE h = CreateFileW(path.c_str(), GENERIC_READ, FILE_SHARE_READ, nullptr, OPEN_EXISTING, 0, nullptr);
-    if (h == INVALID_HANDLE_VALUE) return;
-    DWORD size = GetFileSize(h, nullptr), got = 0;
-    std::vector<BYTE> d(size);
-    ReadFile(h, d.data(), size, &got, nullptr);
-    CloseHandle(h);
-    for (auto& ln : Split(DecodeText(d.data(), got), L'\n')) {
-        if (!ln.empty() && ln.back() == L'\r') ln.pop_back();
-        if (ln.size() > 2 && ln[1] == L'\t') out.push_back({ln[0], ln.substr(2)});
+// A file that exists but cannot be read is not the same as none: an update that
+// took it for empty would forget what is installed, and an uninstall would
+// remove nothing and report success. Brief locks are waited for; `err` gets a
+// message for the user when it stays unreadable.
+enum class LogFile { Missing, Read, Unreadable };
+static LogFile ReadUninstallLog(const std::wstring& path, std::vector<std::pair<wchar_t, std::wstring>>& out, std::wstring* err = nullptr) {
+    std::vector<BYTE> d;
+    for (int tries = 0;;) {
+        DWORD e = 0;
+        HANDLE h = CreateFileW(path.c_str(), GENERIC_READ, FILE_SHARE_READ, nullptr, OPEN_EXISTING, 0, nullptr);
+        if (h == INVALID_HANDLE_VALUE) {
+            e = GetLastError();
+            if (e == ERROR_FILE_NOT_FOUND || e == ERROR_PATH_NOT_FOUND || e == ERROR_INVALID_NAME) return LogFile::Missing;
+        } else {
+            LARGE_INTEGER size = {};
+            DWORD got = 0;
+            if (!GetFileSizeEx(h, &size)) e = GetLastError();
+            else if (size.QuadPart > (256 << 20)) e = ERROR_FILE_TOO_LARGE;
+            else {
+                d.resize((size_t)size.QuadPart);
+                if (!d.empty() && !ReadFile(h, d.data(), (DWORD)d.size(), &got, nullptr)) e = GetLastError();
+                else if (got != d.size()) e = ERROR_HANDLE_EOF;
+            }
+            CloseHandle(h);
+            if (!e) break;
+        }
+        if ((e == ERROR_SHARING_VIOLATION || e == ERROR_LOCK_VIOLATION || e == ERROR_ACCESS_DENIED) && WaitForBriefLock(tries)) continue;
+        std::wstring reason = ErrText(e);
+        Log(L"Could not read " + path + L": " + reason);
+        if (err)
+            *err = L"The list of installed files could not be read:\n" + path + L"\n\n" + reason +
+                   L"\n\nNothing has been changed. Close any programs that are using this file, then try again.";
+        return LogFile::Unreadable;
     }
+    for (auto& ln : Split(DecodeText(d.data(), d.size()), L'\n')) {
+        if (!ln.empty() && ln.back() == L'\r') ln.pop_back();
+        if (ln.size() <= 2 || ln[1] != L'\t') continue;
+        std::wstring p = ln.substr(2);
+        // "D:\\app.exe", as 2.8.2 and earlier wrote it for an app in a drive root,
+        // is D:\app.exe: compared as text, an update would otherwise take the
+        // file it has just installed for an obsolete one.
+        if (ln[0] == L'F' || ln[0] == L'W' || ln[0] == L'D')
+            while (p.size() > 3 && p[1] == L':' && p[2] == L'\\' && p[3] == L'\\') p.erase(3, 1);
+        out.push_back({ln[0], p});
+    }
+    return LogFile::Read;
 }
 
 static bool WriteUninstallLog(const std::wstring& dat, const std::vector<std::pair<wchar_t, std::wstring>>& entries, std::wstring& err);
@@ -1966,7 +2044,7 @@ static bool LoadPackedUninstaller(const BYTE* res, DWORD n, std::vector<BYTE>& o
 
 static bool WriteUninstaller(InstallState& st) {
     NotifyText(WM_APP_STATUS, L"Creating uninstaller...");
-    std::wstring exe = st.dir + L"\\uninstall.exe", dat = st.dir + L"\\uninstall.dat";
+    std::wstring exe = PathIn(st.dir, L"uninstall.exe"), dat = PathIn(st.dir, L"uninstall.dat");
     NotifyText(WM_APP_FILE, exe);
 
     // SetupBuilder embeds a ready-made uninstaller (the stub with this
@@ -2006,8 +2084,8 @@ static bool WriteUninstaller(InstallState& st) {
     // Merge with any previous log so re-installs/upgrades are fully removable.
     // Entries of a previous version that this one no longer installs are noted
     // as obsolete; RemoveObsolete deletes them after the point of no return.
-    std::vector<std::pair<wchar_t, std::wstring>> old, entries;
-    ReadUninstallLog(dat, old);
+    std::vector<std::pair<wchar_t, std::wstring>> entries;
+    const auto& old = st.oldLog;  // read by DoInstall, before anything was changed
     std::set<std::wstring> handledNow = st.touched, dirsNow;  // every path this setup wrote or deliberately kept
     handledNow.insert(Lower(dat));
     for (auto& d : st.uninstallDirs) dirsNow.insert(Lower(d));
@@ -2169,9 +2247,14 @@ static LogRecords RegRecords(const RegistryEntry& r) {
     HKEY root = r.root == L"hklm" || (r.root == L"hka" && g.admin) ? HKEY_LOCAL_MACHINE : HKEY_CURRENT_USER;
     std::wstring where = RootName(root) + L"\\" + ExpandConstants(r.subkey);
     LogRecords out;
-    if (HasFlag(r.flags, L"uninsdeletekey")) out.push_back({L'K', where});
+    bool whole = HasFlag(r.flags, L"uninsdeletekey"), value = HasFlag(r.flags, L"uninsdeletevalue");
+    if (whole && IsSharedRegKey(ExpandConstants(r.subkey))) {  // never the whole key, only the value written there
+        value |= r.type != L"none" || !r.name.empty();
+        whole = false;
+    }
+    if (whole) out.push_back({L'K', where});
     else if (HasFlag(r.flags, L"uninsdeletekeyifempty")) out.push_back({L'E', where});
-    if (HasFlag(r.flags, L"uninsdeletevalue")) out.push_back({L'V', where + L"\x1F" + ExpandConstants(r.name)});
+    if (value) out.push_back({L'V', where + L"\x1F" + ExpandConstants(r.name)});
     return out;
 }
 
@@ -2240,9 +2323,7 @@ static void ApplyRegistry(InstallState& st) {
             else st.warnings.push_back(L"Unable to write the registry value " + where + L"\\" + name + L":\n" + err);
         }
         RegCloseKey(k);
-        if (HasFlag(r.flags, L"uninsdeletekey")) AddLog(st, L'K', where);
-        else if (HasFlag(r.flags, L"uninsdeletekeyifempty")) AddLog(st, L'E', where);
-        if (HasFlag(r.flags, L"uninsdeletevalue")) AddLog(st, L'V', where + L"\x1F" + name);
+        for (auto& [type, path] : RegRecords(r)) AddLog(st, type, path);
     }
 }
 
@@ -2373,8 +2454,25 @@ static bool ChangePath(HKEY root, const std::wstring& dir, bool add, bool* added
     if (type != REG_SZ && type != REG_EXPAND_SZ) type = REG_EXPAND_SZ;
     std::wstring want = NormPathDir(dir), out;
     bool present = false, changed = false;
-    for (auto& part : Split(cur, L';')) {
-        if (Trim(part).empty()) continue;
+    auto folders = [](const std::wstring& list) {
+        std::vector<std::wstring> v;
+        for (auto& part : Split(list, L';'))
+            if (!Trim(part).empty()) v.push_back(part);
+        return v;
+    };
+    std::vector<std::wstring> parts = folders(cur);
+    // Setups built with 2.8.2 and earlier added a folder with ";" in its name,
+    // which became several entries in a row: remove all of them.
+    if (!add && dir.find(L';') != std::wstring::npos) {
+        std::vector<std::wstring> pieces = folders(dir);
+        auto at = std::search(parts.begin(), parts.end(), pieces.begin(), pieces.end(),
+                              [](const std::wstring& a, const std::wstring& b) { return NormPathDir(a) == NormPathDir(b); });
+        if (!pieces.empty() && at != parts.end()) {
+            parts.erase(at, at + pieces.size());
+            changed = true;
+        }
+    }
+    for (auto& part : parts) {
         bool same = NormPathDir(part) == want;
         present |= same;
         if (same && !add) { changed = true; continue; }
@@ -2403,6 +2501,12 @@ static void ApplyPath(InstallState& st) {
     for (auto& d : Split(list, L';')) {
         std::wstring dir = ExpandConstants(Trim(d));
         if (dir.empty()) continue;
+        // It would become two entries, neither of them this folder. (Quotes around
+        // it do not help: not every program that reads PATH understands them.)
+        if (dir.find(L';') != std::wstring::npos) {
+            st.warnings.push_back(L"Not added to the PATH, because Windows reads the \";\" in it as the end of a folder: " + dir);
+            continue;
+        }
         // Every program of every user, and services, look in the system PATH
         // for DLLs and programs: a folder there that users can change would let
         // them plant one that runs with others' rights, up to SYSTEM.
@@ -2533,10 +2637,10 @@ static bool MoveIntoProtected(const std::wstring& from, const std::wstring& to, 
 static bool RebuildOldInstallDir(const std::wstring& dir, PSECURITY_DESCRIPTOR sd, std::wstring& err) {
     std::set<std::wstring> known;
     LogRecords old;
-    ReadUninstallLog(dir + L"\\uninstall.dat", old);
+    if (ReadUninstallLog(PathIn(dir, L"uninstall.dat"), old, &err) == LogFile::Unreadable) return false;
     for (auto& [t, p] : old)
         if (t == L'F' || t == L'W') known.insert(Lower(p));
-    known.insert(Lower(dir + L"\\uninstall.exe"));
+    known.insert(Lower(PathIn(dir, L"uninstall.exe")));
     std::wstring aside = dir + L".old-" + std::to_wstring(GetCurrentProcessId());
     if (!MoveFileExW(dir.c_str(), aside.c_str(), 0)) {
         err = L"Unable to set up the folder\n" + dir + L"\nso that only administrators can change it.\n\n" + ErrText(GetLastError()) +
@@ -2674,7 +2778,7 @@ static bool PrepareAdminDir(InstallState& st) {
             } else {
                 Log(L"Replaced " + st.dir + L" with a folder only administrators can change");
             }
-        } else if (!Exists(st.dir + L"\\uninstall.dat")) {
+        } else if (!Exists(PathIn(st.dir, L"uninstall.dat"))) {
             st.error = L"The folder\n" + st.dir + L"\nalready contains files, and users without administrator rights can change "
                        L"it, so installing for all users there would not be safe.\n\nChoose an empty folder or one in Program Files.";
             ok = false;
@@ -2707,10 +2811,8 @@ static bool CheckFilesInUse(const std::vector<std::wstring>& files, bool allowCa
 // installation open are listed, and the user closes them, goes on or cancels.
 // Only files inside the install folder are looked at.
 static bool CheckInstallFilesInUse(const InstallState& st) {
-    std::vector<std::pair<wchar_t, std::wstring>> entries;
-    ReadUninstallLog(st.dir + L"\\uninstall.dat", entries);
     std::vector<std::wstring> files;
-    for (auto& [t, p] : entries)
+    for (auto& [t, p] : st.oldLog)
         if (t == L'F' && IsInside(p, st.dir)) files.push_back(p);
     if (files.empty()) return true;
     NotifyText(WM_APP_STATUS, L"Checking for programs that use the files...");
@@ -2722,6 +2824,29 @@ static int DoInstall(InstallState& st) {
     NotifyText(WM_APP_STATUS, L"Preparing to install...");
     NotifyProgress(-1);
 
+    // Checked before anything is changed: without the records of the existing
+    // installation, the new uninstall.dat would forget what it installed.
+    const std::wstring dat = PathIn(st.dir, L"uninstall.dat");
+    auto readOldLog = [&] {
+        st.oldLog.clear();
+        std::wstring why;
+        if (ReadUninstallLog(dat, st.oldLog, &why) != LogFile::Unreadable || !cfg.GetBool(L"Uninstaller", true)) return true;
+        st.error = why;
+        return false;
+    };
+    if (!readOldLog()) {
+        if (!g_cancel) return RESULT_FAILED;
+        st.untouched = true;
+        return RESULT_CANCELLED;
+    }
+    // Readable now, but not when the component selection was taken from it: the
+    // defaults shown (or used silently) could remove components.
+    if (!g.compUnknownDir.empty() && CanonicalPath(g.compUnknownDir) == CanonicalPath(st.dir)) {
+        st.error = L"The list of installed files could not be read when setup started:\n" + dat +
+                   L"\n\nNothing has been changed. Please run setup again.";
+        return RESULT_FAILED;
+    }
+
     DWORD e;
     if (g.admin && g.elevated) {
         if (!PrepareAdminDir(st)) return RESULT_FAILED;
@@ -2729,6 +2854,8 @@ static int DoInstall(InstallState& st) {
         st.error = L"Unable to create the folder:\n" + st.dir + L"\n\n" + ErrText(e);
         return RESULT_FAILED;
     }
+    // Again, now that users can no longer change an all-users install folder.
+    if (g.admin && g.elevated && !readOldLog()) return RESULT_FAILED;
     AddUninstallDirs(st, st.dir);
     // Folders above it that setup had to create ("Vendor" in Vendor\App) go with
     // the app too, when they are empty by then.
@@ -2765,6 +2892,7 @@ static int DoInstall(InstallState& st) {
         st.createdDirs.insert(st.createdDirs.end(), made.begin(), made.end());
         st.uninstallDirs.insert(made.begin(), made.end());
         std::wstring berr;
+        size_t backups = st.backups.size();
         if (!BackupBeforeWrite(st, lnk, berr)) {
             st.warnings.push_back(L"Unable to replace the shortcut " + lnk);
             continue;
@@ -2772,7 +2900,10 @@ static int DoInstall(InstallState& st) {
         bool existed = Exists(lnk);
         HRESULT hr = CreateLink(lnk, s);
         if (FAILED(hr)) {
-            st.warnings.push_back(L"Unable to create the shortcut " + lnk + L"\n" + ErrText((DWORD)hr));
+            if (!existed) DeleteFileW(lnk.c_str());  // an incomplete one
+            bool kept = st.backups.size() > backups && RestoreLastBackup(st);
+            st.warnings.push_back(L"Unable to create the shortcut " + lnk + L"\n" + ErrText((DWORD)hr) +
+                                  (kept ? L"\nThe existing shortcut was kept." : L""));
             continue;
         }
         if (!existed) st.createdFiles.push_back(lnk);
@@ -2796,7 +2927,7 @@ static int DoInstall(InstallState& st) {
     ApplyPath(st);
     if (st.logDirty && cfg.GetBool(L"Uninstaller", true)) {
         std::wstring err;
-        if (!WriteUninstallLog(st.dir + L"\\uninstall.dat", st.logEntries, err)) st.warnings.push_back(err);
+        if (!WriteUninstallLog(PathIn(st.dir, L"uninstall.dat"), st.logEntries, err)) st.warnings.push_back(err);
     }
 
     // Registered after the point of no return so a rollback never leaves a stale entry.
@@ -2850,6 +2981,7 @@ static void Rollback(InstallState& st) {
 static DWORD WINAPI InstallThread(LPVOID) {
     CoInitializeEx(nullptr, COINIT_APARTMENTTHREADED);
     int result = DoInstall(g_st);
+    for (auto& w : g_st.warnings) Log(L"Warning: " + w);
     if (result != RESULT_OK) {
         Log(result == RESULT_CANCELLED ? L"Installation cancelled." : L"Installation failed: " + g_st.error);
         NotifyText(WM_APP_STATUS, L"Rolling back changes...");
@@ -2901,7 +3033,7 @@ static DirCheck CheckDir(std::wstring input) {
                   L"install it into the new folder.";
         return r;
     }
-    r.existsNonEmpty = IsDir(r.dir) && DirHasEntries(r.dir) && !Exists(r.dir + L"\\uninstall.dat");
+    r.existsNonEmpty = IsDir(r.dir) && DirHasEntries(r.dir) && !Exists(PathIn(r.dir, L"uninstall.dat"));
     if (g.admin && g.elevated) {  // the same rules as PrepareAdminDir and PrepareParents
         if (r.existsNonEmpty && !IsAdminOnly(r.dir)) {
             r.error = L"This folder already contains files, and users without administrator rights can change it, so "
@@ -3126,13 +3258,13 @@ static void Paint(HDC dc) {
     RECT all = {0, 0, W, H};
     FillRect(dc, &all, GetSysColorBrush(COLOR_BTNFACE));
     SetBkMode(dc, TRANSPARENT);
-    COLORREF text = GetSysColor(COLOR_WINDOWTEXT);
+    COLORREF text = GetSysColor(COLOR_WINDOWTEXT);  // on COLOR_WINDOW: white, except in high contrast themes
     const std::wstring& app = g.appName;
     int p = CurPage();
 
     if (p == PG_WELCOME || p == PG_FINISH) {
         RECT body = {0, 0, W, lineY};
-        FillRect(dc, &body, g.white);
+        FillRect(dc, &body, GetSysColorBrush(COLOR_WINDOW));
         COLORREF c1 = g.wizColor;
         COLORREF c2 = RGB(GetRValue(c1) * 4 / 10, GetGValue(c1) * 4 / 10, GetBValue(c1) * 4 / 10);
         TRIVERTEX v[2] = {{0, 0, (COLOR16)(GetRValue(c1) << 8), (COLOR16)(GetGValue(c1) << 8), (COLOR16)(GetBValue(c1) << 8), 0},
@@ -3185,7 +3317,7 @@ static void Paint(HDC dc) {
         }
     } else {
         RECT head = {0, 0, W, S(kHeaderH)};
-        FillRect(dc, &head, g.white);
+        FillRect(dc, &head, GetSysColorBrush(COLOR_WINDOW));
         int iconSize = GetSystemMetricsForDpi(SM_CXICON, g.dpi);
         DrawIconEx(dc, W - S(16) - iconSize, (S(kHeaderH) - iconSize) / 2, g.iconBig, iconSize, iconSize, 0, nullptr, DI_NORMAL);
         int hw = W - S(80) - iconSize;
@@ -3201,6 +3333,7 @@ static void Paint(HDC dc) {
         }
         DrawBlock(dc, g.bold, text, title, S(20), S(12), hw);
         DrawBlock(dc, g.font, text, sub, S(36), S(30), hw);
+        text = GetSysColor(COLOR_BTNTEXT);  // the rest of the page is on COLOR_BTNFACE
 
         int x = S(40), w = W - S(80), y = S(80);
         switch (p) {
@@ -3549,7 +3682,7 @@ static LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
         HWND c = (HWND)lp;
         bool white = IsRunCheck(c) || c == g.memo;
         SetBkColor(dc, white ? GetSysColor(COLOR_WINDOW) : GetSysColor(COLOR_BTNFACE));
-        SetTextColor(dc, GetSysColor(COLOR_WINDOWTEXT));
+        SetTextColor(dc, GetSysColor(white ? COLOR_WINDOWTEXT : COLOR_BTNTEXT));
         return (LRESULT)(white ? GetSysColorBrush(COLOR_WINDOW) : GetSysColorBrush(COLOR_BTNFACE));
     }
     case WM_NOTIFY: {
@@ -3607,7 +3740,7 @@ static LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
         }
         g.success = wp == RESULT_OK;
         if (!g.success) MessageBoxW(hwnd, g_st.error.c_str(), L"Setup", MB_OK | MB_ICONERROR);
-        if (!g_st.warnings.empty()) {
+        if (g.success && !g_st.warnings.empty()) {
             std::wstring w = L"Setup completed, but the following problems occurred:\n";
             for (auto& s : g_st.warnings) w += L"\n" + s + L"\n";
             MessageBoxW(hwnd, w.c_str(), L"Setup", MB_OK | MB_ICONWARNING);
@@ -3628,7 +3761,6 @@ static LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
 
 static int RunWizard(int show) {
     LoadLibraryExW(L"Msftedit.dll", nullptr, LOAD_LIBRARY_SEARCH_SYSTEM32);
-    g.white = CreateSolidBrush(RGB(255, 255, 255));
     WNDCLASSEXW wc = {sizeof(wc)};
     wc.lpfnWndProc = WndProc;
     wc.hInstance = g.inst;
@@ -3686,6 +3818,7 @@ static int RunSilent() {
 // progress through the Notify* functions when a window is attached.
 // ===========================================================================
 static std::vector<std::wstring> g_uninstFailed;
+static std::wstring g_uninstError;  // why the uninstaller stopped before removing anything
 // NSIS-style in-place uninstall (`uninstall.exe _?=<dir>`): the caller waits for
 // this process and deletes uninstall.exe itself afterwards.
 static bool g_inPlaceUninstall = false;
@@ -3701,13 +3834,17 @@ static void DeleteTree(const std::wstring& dir);
 // The component selection: each component's default, then what an existing
 // installation in `dir` had (components it did not know keep their default),
 // then /COMPONENTS= (exactly those, plus the fixed ones). Returns false if the
-// list names an unknown component.
-static bool LoadComponents(const std::wstring& dir, const std::wstring& list, bool hasList) {
+// list names an unknown component. `known`: the records of uninstall.dat, if
+// the caller has read it.
+static bool LoadComponents(const std::wstring& dir, const std::wstring& list, bool hasList, const LogRecords* known = nullptr) {
     g.compSel.clear();
     g.compInstalled.clear();
+    g.compUnknownDir.clear();
     for (auto& c : cfg.components) g.compSel[c.name] = !HasFlag(c.flags, L"unchecked");
     LogRecords entries;
-    ReadUninstallLog(dir + L"\\uninstall.dat", entries);
+    if (known) entries = *known;
+    else if (!cfg.components.empty() && ReadUninstallLog(PathIn(dir, L"uninstall.dat"), entries) == LogFile::Unreadable && !hasList)
+        g.compUnknownDir = dir;
     bool remembered = false;
     for (auto& [t, p] : entries) {
         if (t != L'C') continue;
@@ -3775,9 +3912,13 @@ static void UndoSystemChanges(const std::vector<std::pair<wchar_t, std::wstring>
                 if (ChangePath(r, extra, false)) Log(L"Removed from PATH: " + extra);
             } else if (pass == 1 && (t == L'K' || t == L'O')) {
                 if (!open(key, root, sub) || sub.empty()) continue;
+                if (IsSharedRegKey(sub)) {  // recorded by an installer of an older SetupBuilder
+                    Log(L"Registry key is shared with other programs; left in place: " + key);
+                    continue;
+                }
                 if (t == L'O') {  // a ProgId or protocol: only while it still opens this installation
                     std::wstring cmd = ReadRegString(root, sub + L"\\shell\\open\\command", nullptr);
-                    if (!cmd.empty() && Lower(cmd).find(Lower(g.installDir) + L"\\") == std::wstring::npos) {
+                    if (!cmd.empty() && Lower(cmd).find(Lower(PathIn(g.installDir, L""))) == std::wstring::npos) {
                         Log(L"Registry key now belongs to another program; left in place: " + key);
                         continue;
                     }
@@ -4156,19 +4297,28 @@ static void DeleteExtras() {
 
 static int DoUninstall() {
     Log(L"Uninstalling from: " + g.installDir);
-    LoadComponents(g.installDir, L"", false);  // for [UninstallRun] entries with Components
     g_uninstFailed.clear();
+    g_uninstError.clear();
     NotifyProgress(-1);
 
     std::vector<std::pair<wchar_t, std::wstring>> entries;
-    ReadUninstallLog(g.installDir + L"\\uninstall.dat", entries);
+    const std::wstring dat = PathIn(g.installDir, L"uninstall.dat");
+    LogFile state = ReadUninstallLog(dat, entries, &g_uninstError);
+    if (state == LogFile::Read && entries.empty())  // setup always writes some
+        g_uninstError = L"The list of installed files is damaged:\n" + dat + L"\n\nNothing has been removed. Install " + g.appName +
+                        L" again, then uninstall it.";
+    if (!g_uninstError.empty()) {  // uninstall.exe stays, so the user can try again
+        Log(L"Uninstall failed: " + g_uninstError);
+        return RESULT_FAILED;
+    }
+    LoadComponents(g.installDir, L"", false, &entries);  // for [UninstallRun] entries with Components
     // With administrator rights, trust uninstall.dat only if users cannot change
     // it (an all-users installation by an older SetupBuilder outside Program Files
     // left it changeable). Otherwise remove only files and folders inside the
     // install folder, and none of the registry or PATH changes it lists.
     // The folders above it count too: whoever can replace one of them could
     // have put their own installation folder there.
-    bool untrusted = g.elevated && !(IsAdminOnly(g.installDir) && IsAdminOnly(g.installDir + L"\\uninstall.dat") &&
+    bool untrusted = g.elevated && !(IsAdminOnly(g.installDir) && IsAdminOnly(PathIn(g.installDir, L"uninstall.dat")) &&
                                      ChainCannotBeReplaced(g.installDir));
     if (untrusted) {
         size_t before = entries.size();
@@ -4257,6 +4407,11 @@ static DWORD WINAPI UninstallThread(LPVOID) {
     return 0;
 }
 
+// Passed on when this program starts itself again with the same arguments: the
+// full path of a relative /LOG=, which would mean another file in the folder
+// that copy runs in. Empty when it is not needed.
+static std::wstring g_logArg;
+
 static bool HasVisibleWindow(DWORD pid) {
     struct Find { DWORD pid; bool found; } f = {pid, false};
     EnumWindows([](HWND w, LPARAM lp) -> BOOL {
@@ -4318,7 +4473,7 @@ struct Args {
     bool allUsers = false, currentUser = false, hasComponents = false, closeApps = false, allowDowngrade = false;
     bool unelevated = false;  // restarted without administrator rights (see DropElevation)
     bool passive = false;
-    std::wstring dir, log, uninstallDir, inPlaceDir, components, pageState;
+    std::wstring dir, log, logPath, uninstallDir, inPlaceDir, components, pageState;
     DWORD waitPid = 0;
     ULONG_PTR resultHandle = 0;  // uninstaller stage 2: inherited pipe to report the result to stage 1
 };
@@ -4457,7 +4612,7 @@ static void FocusStartedProgram(const std::wstring& exe, DWORD ms) {
 // (plus extra), waits for it and returns its exit code; -2 if the user declined
 // the UAC prompt, -1 on other errors.
 static int RelaunchElevated(const std::wstring& extra) {
-    std::wstring params = PathGetArgsW(GetCommandLineW());
+    std::wstring params = g_logArg + L" " + PathGetArgsW(GetCommandLineW());  // first: "_?=<dir>" must stay last
     params += extra;
     Log(L"Restarting with administrator rights");
     if (g_log != INVALID_HANDLE_VALUE) {  // the elevated copy appends to the same log
@@ -4493,7 +4648,7 @@ static int RelaunchElevated(const std::wstring& extra) {
 static int DropElevation(const Args& a, const std::wstring& extra) {
     if (g.admin || !g.elevated || a.unelevated || !HasLimitedToken()) return -1;
     // Extra arguments go first: an NSIS-style "_?=<dir>" must stay last.
-    std::wstring cmdline = L"\"" + g.exePath + L"\" /UNELEVATED" + extra + L" " + PathGetArgsW(GetCommandLineW());
+    std::wstring cmdline = L"\"" + g.exePath + L"\" /UNELEVATED" + g_logArg + extra + L" " + PathGetArgsW(GetCommandLineW());
     Log(L"Installed for the current user only: restarting without administrator rights");
     if (g_log != INVALID_HANDLE_VALUE) {  // the restarted copy appends to the same log
         CloseHandle(g_log);
@@ -4651,10 +4806,11 @@ static int ChooseScope(const Args& a) {
     }
 }
 
-// The scope an installation was made with, from its uninstall.dat.
-static bool InstalledForAllUsers(const std::wstring& dir) {
+// The scope an installation was made with, from its uninstall.dat. `err` is set
+// when that cannot be read.
+static bool InstalledForAllUsers(const std::wstring& dir, std::wstring& err) {
     std::vector<std::pair<wchar_t, std::wstring>> entries;
-    ReadUninstallLog(dir + L"\\uninstall.dat", entries);
+    ReadUninstallLog(PathIn(dir, L"uninstall.dat"), entries, &err);
     for (auto& [t, p] : entries)
         if (t == L'M') return IEquals(p, L"global");
     for (auto& [t, p] : entries)  // older logs: an HKLM Apps-list entry
@@ -4724,11 +4880,19 @@ static int RunUninstaller(Args a) {
         g_inPlaceUninstall = true;
         a.uninstallDir = a.inPlaceDir;
     }
+    // "D:" is the drive root here. Stage 1 passes it without the backslash,
+    // which would escape the closing quote on the command line.
+    if (a.uninstallDir.size() == 2 && a.uninstallDir[1] == L':') a.uninstallDir += L'\\';
     std::wstring title = g.appName + L" Uninstall";
     auto box = [&](const std::wstring& m, UINT flags) { return g.silent ? IDOK : MessageBoxW(nullptr, m.c_str(), title.c_str(), flags); };
     // An installation for all users needs administrator rights to remove. The
     // first stage restarts elevated; the temp copy it starts inherits that.
-    g.admin = InstalledForAllUsers(stage1 && !g_inPlaceUninstall ? g.exeDir : a.uninstallDir);  // for {autopf} etc.
+    std::wstring unreadable;
+    g.admin = InstalledForAllUsers(stage1 && !g_inPlaceUninstall ? g.exeDir : a.uninstallDir, unreadable);  // for {autopf} etc.
+    if (!unreadable.empty() && (stage1 || g_inPlaceUninstall)) {  // the temp copy reports it to stage 1 below
+        box(unreadable, MB_OK | MB_ICONERROR);
+        return g_inPlaceUninstall ? 2 : 1;  // failed
+    }
     if ((stage1 || g_inPlaceUninstall) && !g.elevated && g.admin) {
         int rc = RelaunchElevated(L"");
         if (rc >= 0) return rc;
@@ -4749,7 +4913,7 @@ static int RunUninstaller(Args a) {
         // Stage 1 (running from the app folder): confirm, then re-launch a temp copy
         // so that uninstall.exe itself and its folder can be deleted.
         std::wstring dir = g.exeDir;
-        if (!Exists(dir + L"\\uninstall.dat")) {
+        if (!Exists(PathIn(dir, L"uninstall.dat"))) {
             box(L"The file uninstall.dat is missing from:\n" + dir + L"\n\nUninstall cannot continue.", MB_OK | MB_ICONERROR);
             return 1;
         }
@@ -4826,7 +4990,7 @@ static int RunUninstaller(Args a) {
         // Not passed on to programs this copy starts ([UninstallRun], exec):
         // they could report a result to stage 1 in its place.
         SetHandleInformation(resultPipe, HANDLE_FLAG_INHERIT, 0);
-        g_deferredExe = a.uninstallDir + L"\\uninstall.exe";
+        g_deferredExe = PathIn(a.uninstallDir, L"uninstall.exe");
     } else if (a.waitPid) {
         HANDLE p = OpenProcess(SYNCHRONIZE, FALSE, a.waitPid);
         if (p) { WaitForSingleObject(p, 30000); CloseHandle(p); }
@@ -4843,7 +5007,11 @@ static int RunUninstaller(Args a) {
     LoadComponents(g.installDir, L"", false);  // what is installed, for the web UI's info.components
 
     int rc = -1;
-    if (webPossible && !a.confirmed) {
+    if (!unreadable.empty()) {
+        box(unreadable, MB_OK | MB_ICONERROR);
+        rc = 1;
+    }
+    if (rc == -1 && webPossible && !a.confirmed) {
         gw.devTools = a.webDevTools;
         gw.uninstallMode = true;
         if (!RunWebUi(rc)) {
@@ -4869,6 +5037,8 @@ static int RunUninstaller(Args a) {
             box(L"Uninstall was cancelled. " + g.appName + L" has not been removed.", MB_OK | MB_ICONINFORMATION);
         } else if (rc == 0) {
             box(g.appName + L" was successfully removed from your computer.", MB_OK | MB_ICONINFORMATION);
+        } else if (!g_uninstError.empty()) {
+            box(g_uninstError, MB_OK | MB_ICONERROR);
         } else {
             std::wstring m = L"Uninstall complete.\n\nSome elements could not be removed. You can remove them manually:\n";
             for (size_t i = 0; i < g_uninstFailed.size() && i < 10; ++i) m += L"\n" + g_uninstFailed[i];
@@ -4962,6 +5132,7 @@ static Args ParseArgs() {
         else if (IEquals(s, L"/?") || IEquals(s, L"/HELP") || IEquals(s, L"-h") || IEquals(s, L"--help")) a.help = true;
         else if (value(L"/DIR=", a.dir) || value(L"/D=", a.dir)) {}
         else if (value(L"/LOG=", a.log)) {}
+        else if (value(L"/LOGPATH=", a.logPath)) {}  // see g_logArg
         else if (value(L"/COMPONENTS=", a.components)) a.hasComponents = true;
         else if (value(L"/UNINSTALLDIR=", a.uninstallDir)) {}
         else if (value(L"/WAITPID=", pid)) a.waitPid = wcstoul(pid.c_str(), nullptr, 10);
@@ -4969,6 +5140,7 @@ static Args ParseArgs() {
         else if (IEquals(s, L"/UNELEVATED")) a.unelevated = true;
     }
     LocalFree(argv);
+    if (!a.logPath.empty()) a.log = a.logPath;
     // NSIS convention: `_?=<dir>` is last, unquoted, and may contain spaces.
     // Only a " _?=" outside quotes counts, not one inside a quoted /LOG= or /DIR= value.
     std::wstring raw = GetCommandLineW();
@@ -5045,6 +5217,14 @@ int WINAPI wWinMain(HINSTANCE inst, HINSTANCE, PWSTR, int show) {
     g.noRun = a.noRun;
     InitializeCriticalSection(&g_logCs);
     if (!a.log.empty()) {
+        // Relative to the folder setup was started in. Its other copies (elevated,
+        // or the uninstaller's temporary one) run in another folder.
+        wchar_t full[MAX_PATH * 4];
+        DWORD n = GetFullPathNameW(a.log.c_str(), ARRAYSIZE(full), full, nullptr);
+        if (n && n < ARRAYSIZE(full) && a.log != full) {
+            a.log = full;
+            if (a.log.back() != L'\\') g_logArg = L" \"/LOGPATH=" + a.log + L"\"";
+        }
         // Shared for writing: the uninstaller's temporary copy appends to the
         // same log while stage 1 still has it open (it waits for the result).
         // Appends from several processes do not overwrite each other.
@@ -5143,7 +5323,7 @@ int WINAPI wWinMain(HINSTANCE inst, HINSTANCE, PWSTR, int show) {
         // A page that runs silently decides itself: it may take over an older
         // installation that another installer made (setup.info.update).
         bool pageSilent = g.silent && PageRunsSilently(a);
-        if (a.updateOnly && !pageSilent && prev.empty() && !Exists(g.installDir + L"\\uninstall.dat")) {
+        if (a.updateOnly && !pageSilent && prev.empty() && !Exists(PathIn(g.installDir, L"uninstall.dat"))) {
             Log(L"/UPDATE: " + g.appName + L" is not installed, so there is nothing to update. Exit code: " +
                 std::to_wstring(kExitNotInstalled));
             if (!g.silent)
@@ -5182,7 +5362,7 @@ int WINAPI wWinMain(HINSTANCE inst, HINSTANCE, PWSTR, int show) {
             if (!RunWebUi(rc)) {
                 if (fallback && g.silent) {
                     Log(L"Installing without the page.");
-                    bool installed = !prev.empty() || Exists(g.installDir + L"\\uninstall.dat");
+                    bool installed = !prev.empty() || Exists(PathIn(g.installDir, L"uninstall.dat"));
                     rc = a.updateOnly && !installed ? kExitNotInstalled : RunSilent();
                 } else if (fallback) {
                     Log(L"Falling back to the classic wizard.");
